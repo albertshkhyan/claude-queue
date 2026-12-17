@@ -1,0 +1,10 @@
+#!/bin/sh
+# Claude Queue CLI shim. Resolves its own install dir (works through symlinks).
+SELF="$0"
+while [ -h "$SELF" ]; do
+  LINK=$(readlink "$SELF")
+  case "$LINK" in /*) SELF="$LINK" ;; *) SELF="$(dirname "$SELF")/$LINK" ;; esac
+done
+ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
+NODE="${CQ_NODE:-node}"
+exec "$NODE" --disable-warning=ExperimentalWarning "$ROOT/dist/src/cli.js" "$@"

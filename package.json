@@ -1,0 +1,19 @@
+{
+  "name": "claude-queue",
+  "version": "0.1.0",
+  "description": "Local, persistent task queue for Claude Code (managed worker + hooks + dashboard)",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "bin": { "cq": "bin/cq" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --disable-warning=ExperimentalWarning --test --test-concurrency=1 dist/test/*.test.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.6.0"
+  }
+}

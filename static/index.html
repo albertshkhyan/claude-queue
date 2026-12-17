@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Queue</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">Claude Queue</div>
+  <select id="project" aria-label="Project filter"><option value="">All projects</option></select>
+  <input id="search" type="search" placeholder="Search history  (/)" aria-label="Search history">
+  <div class="spacer"></div>
+  <span id="worker" class="pill">Worker: …</span>
+  <span id="qstate" class="pill"></span>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<main>
+  <section>
+    <h2>Running</h2>
+    <div id="active" class="list"></div>
+  </section>
+  <section>
+    <h2>Up next <span class="hint">drag to reorder</span></h2>
+    <div id="queued" class="list"></div>
+  </section>
+  <section>
+    <h2>Needs attention</h2>
+    <div id="attention" class="list"></div>
+  </section>
+  <section>
+    <h2 id="doneTitle">Completed</h2>
+    <div id="done" class="list"></div>
+  </section>
+</main>
+
+<footer>
+  <button id="addBtn" class="primary" title="New task (n)">+ Add task</button>
+  <button id="pauseBtn" title="Pause / resume (p)">Pause</button>
+  <button id="startBtn" title="Start worker">Start worker</button>
+  <label class="toggle"><input type="checkbox" id="autoT"> auto</label>
+  <label class="toggle"><input type="checkbox" id="verifyT"> verify</label>
+  <label class="toggle">on error
+    <select id="onErrorT"><option value="pause">pause</option><option value="continue">continue</option></select>
+  </label>
+  <div class="spacer"></div>
+  <span class="hint">n new · / search · j/k move · enter open · esc close</span>
+</footer>
+
+<dialog id="addDlg">
+  <form id="addForm" method="dialog">
+    <h3>New task</h3>
+    <label>Project
+      <input id="fProject" list="projectList" required placeholder="/Users/you/Developer/app">
+      <datalist id="projectList"></datalist>
+    </label>
+    <label>Prompt <textarea id="fPrompt" rows="7" required></textarea></label>
+    <div class="row">
+      <label>After (ids) <input id="fAfter" placeholder="12, 13"></label>
+      <label>Priority <select id="fPriority"><option value="">normal</option><option>low</option><option>high</option><option>urgent</option></select></label>
+      <label>Scope <select id="fScope"><option value="">auto</option><option value="normal">normal</option><option value="read-only">read-only</option><option value="docs-only">docs-only</option></select></label>
+      <label>Mode <select id="fMode"><option value="managed">managed</option><option value="manual">manual review</option></select></label>
+    </div>
+    <label>Attachments <input id="fFiles" type="file" multiple></label>
+    <div id="addErr" class="err"></div>
+    <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button id="addSubmit" class="primary" value="ok">Add to queue</button></div>
+  </form>
+</dialog>
+
+<aside id="drawer" hidden>
+  <div class="drawer-head"><span id="dTitle"></span><button id="dClose" aria-label="Close">✕</button></div>
+  <div id="dBody"></div>
+</aside>
+
+<script src="app.js"></script>
+</body>
+</html>
