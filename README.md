@@ -106,4 +106,4 @@ Failures: network, server or crash errors **with no file changes** are retried a
 
 ## Tests
 
-`npm test` runs 43 tests against a mock `claude` binary (`test/fixtures/mock-claude.mjs`), so they use no Claude usage. They cover FIFO and priority order, dependencies and cycles, pause and resume, locking, duplicate prevention, recovery, approvals, persistence, attachments, project isolation, hook recursion, 16 parallel submissions, cancellation, hostile prompt text, settings merging, dashboard security, and the Telegram bot and remote approvals against a fake Bot API.
+`npm test` runs 44 tests against a mock `claude` binary (`test/fixtures/mock-claude.mjs`), so they use no Claude usage. They cover FIFO and priority order, dependencies and cycles, pause and resume, locking, duplicate prevention, recovery, approvals, persistence, attachments, project isolation, hook recursion, 16 parallel submissions, cancellation, hostile prompt text, settings merging, dashboard security, and the Telegram bot and remote approvals against a fake Bot API.

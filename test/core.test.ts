@@ -167,3 +167,19 @@ test("16. arbitrary prompt content is kept literally by both readers", () => {
   const t = addTask(e.db, { cwd: e.project(), prompt: nasty });
   assert.equal(mustGet(e.db, t.id).prompt, nasty);
 });
+
+test("mistyped options never become tasks (cq --help, cq -x)", async () => {
+  const { execute } = await import("../src/commands.js");
+  const e = setup();
+  const p = e.project();
+  for (const argv of [["--help"], ["-h"], ["--version"], ["--bogus", "do", "stuff"], ["-x"]]) {
+    await execute(argvReader(argv), { db: e.db, cwd: p, source: "cli", env: {} });
+  }
+  assert.equal(listTasks(e.db).length, 0);
+  const r = await execute(argvReader(["--read-only", "Audit the keyboard"]), { db: e.db, cwd: p, source: "cli", env: {} });
+  assert.equal(r.code, 0);
+  assert.equal(listTasks(e.db)[0].scope, "read-only");
+  const r2 = await execute(argvReader(["add", "--", "--literal text"]), { db: e.db, cwd: p, source: "cli", env: {} });
+  assert.equal(r2.code, 0);
+  assert.equal(listTasks(e.db).at(-1)!.prompt, "--literal text");
+});

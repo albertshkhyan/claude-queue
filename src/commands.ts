@@ -57,11 +57,23 @@ function projectFilter(ctx: Ctx, v: string[] | undefined, all: boolean): string 
   return undefined;
 }
 
+const ADD_FLAGS = new Set(["--after", "-a", "--file", "-f", "--priority", "-p", "--mode", "--scope", "--verify", "--title", "-t", "--project", "--max-retries", "--prompt-file", "--manual", "--read-only", "--docs-only", "--stdin"]);
+
+function pkgVersion(): string {
+  try { return JSON.parse(readFileSync(join(installRoot(), "package.json"), "utf8")).version; } catch { return "?"; }
+}
+
 export async function execute(r: Reader, ctx: Ctx): Promise<Out> {
   const first = r.peek();
   if (first === undefined) return help();
   let cmd = first.toLowerCase();
-  if (COMMANDS.includes(cmd)) r.next(); else cmd = "add"; // `/queue <prompt>` and `cq "<prompt>"`
+  if (["-h", "--help", "-help", "?"].includes(cmd)) return help();
+  if (["-v", "--version", "version"].includes(cmd)) return ok("claude-queue " + pkgVersion());
+  if (COMMANDS.includes(cmd)) r.next();
+  else if (cmd.startsWith("-") && !ADD_FLAGS.has(cmd.split("=")[0])) {
+    // Never turn a mistyped option into a queued task.
+    return bad(`error: unknown option ${first}. Run cq help. (To queue text that starts with "-", use: cq add -- "<text>")`);
+  } else cmd = "add"; // `/queue <prompt>` and `cq "<prompt>"`
   try {
     return await dispatch(cmd, r, ctx);
   } catch (e) {
