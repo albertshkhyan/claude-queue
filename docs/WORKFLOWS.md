@@ -1,5 +1,7 @@
 # Example workflows
 
+![Adding a task from the dashboard, with a dependency](assets/add-task.png)
+
 ## Queue while Claude works (the main use case)
 
 Claude is implementing Task A in VS Code or Cursor. In a second terminal inside the project:
