@@ -138,6 +138,38 @@ Queue
 
 Settings, hooks and file paths can only be changed on the Mac.`;
 
+/** Commands shown in Telegram's "/" menu. Project shortcuts are added per paired chat. */
+export const BOT_COMMANDS: { command: string; description: string }[] = [
+  { command: "add", description: "Queue a task in the default project" },
+  { command: "in", description: "Queue a task in a project: /in <project> <text>" },
+  { command: "use", description: "Choose the default project" },
+  { command: "status", description: "What is running now" },
+  { command: "list", description: "Queued and attention-needed tasks" },
+  { command: "show", description: "Task details: /show <id>" },
+  { command: "log", description: "Claude's last steps: /log <id>" },
+  { command: "away", description: "Forward approvals from my own sessions" },
+  { command: "back", description: "Stop forwarding (I'm at the Mac)" },
+  { command: "requests", description: "Open approval requests" },
+  { command: "approve", description: "Approve / answer: /approve <id> [answer]" },
+  { command: "retry", description: "Retry a task: /retry <id>" },
+  { command: "accept", description: "Mark done after review: /accept <id>" },
+  { command: "skip", description: "Skip a task: /skip <id>" },
+  { command: "cancel", description: "Cancel a task: /cancel <id>" },
+  { command: "pause", description: "Pause the queue" },
+  { command: "resume", description: "Resume the queue" },
+  { command: "history", description: "Finished tasks" },
+  { command: "projects", description: "Projects and their shortcuts" },
+  { command: "help", description: "All commands" },
+];
+const RESERVED = new Set([...BOT_COMMANDS.map((c) => c.command), "start", "pair", "next", "stop", "answer", "remove", "logs", "hold", "release", "priority", "move"]);
+
+/** Telegram command names: a-z, 0-9, _ ; max 32 chars. Returns null if unusable or reserved. */
+export function projectSlug(name: string): string | null {
+  const s = name.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+  if (!s || RESERVED.has(s) || /^\d/.test(s)) return null;
+  return s;
+}
+
 // ------------------------------------------------------------------ bridge
 
 export interface BridgeOpts { log?: (m: string) => void; api?: TgApi; pollTimeoutSec?: number }
@@ -189,6 +221,7 @@ export class TelegramBridge {
       try {
         const cfg = loadTg();
         if (cfg.enabled && cfg.token && cfg.allowedUserId) {
+          await this.syncCommands(cfg);
           await this.flushRequests(cfg);
           await this.flushNotifications(cfg);
         }
@@ -224,7 +257,7 @@ export class TelegramBridge {
       if (!this.authorized(cfg, q.from.id, "private")) { await api.call("answerCallbackQuery", { callback_query_id: q.id, text: "Not allowed" }); return; }
       const reply = await this.onButton(q.data ?? "");
       await api.call("answerCallbackQuery", { callback_query_id: q.id, text: clip(reply.split("\n")[0], 190) });
-      const quiet = /^(perm|ask|stopdone):/.test(q.data ?? "");
+      const quiet = /^(perm|ask|stopdone|use):/.test(q.data ?? "");
       if (quiet && q.message) {
         // Remove the buttons so a decision can't be made twice; show what was decided.
         await api.call("editMessageReplyMarkup", { chat_id: q.message.chat.id, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
@@ -287,7 +320,11 @@ export class TelegramBridge {
         return this.add(cfg, api, m, name, rest.slice(name.length).trim());
       }
       case "use": {
-        if (!rest) return { text: `Default project: ${cfg.defaultProject ?? "(none)"}\n${this.projectList(cfg)}` };
+        if (!rest) {
+          const names = this.projectNames(cfg);
+          if (!names.length) return { text: this.projectList(cfg) };
+          return { text: `Default project: ${cfg.defaultProject ?? "(none)"}\nChoose one:`, buttons: names.map((n) => [{ text: n === cfg.defaultProject ? `• ${n}` : n, callback_data: `use:${n}`.slice(0, 64) }]) };
+        }
         if (!this.projectPath(cfg, rest)) return { text: `Unknown project "${rest}".\n${this.projectList(cfg)}` };
         const c = loadTg(); c.defaultProject = rest; saveTg(c);
         return { text: `Default project is now ${rest}` };
@@ -320,12 +357,33 @@ export class TelegramBridge {
         return { text: r.out };
       }
       default: {
+        const shortcut = this.projectNames(cfg).find((n) => projectSlug(n) === cmd);
+        if (shortcut) {
+          if (!rest) { const c = loadTg(); c.defaultProject = shortcut; saveTg(c); return { text: `Default project is now ${shortcut}. Send a message to queue a task there, or /${cmd} <task>.` }; }
+          return this.add(cfg, api, m, shortcut, rest);
+        }
         if (!PASSTHROUGH.has(cmd)) return { text: `Unknown or Mac-only command /${cmd}. Send /help.` };
         const r = await execute(lineReader(`${cmd} ${cmd === "list" || cmd === "history" ? "--all " : ""}${rest}`), { db: this.db, cwd: ctxCwd, source: "telegram", env: {} });
         const extra = cmd === "status" ? `\naway mode: ${isAway(this.db) ? "ON (/back to stop)" : "off (/away to forward approvals from your own sessions)"}` : "";
         return { text: (r.out || "(no output)") + extra };
       }
     }
+  }
+
+  projectNames(cfg: TgConfig): string[] {
+    return [...new Set([...Object.keys(cfg.aliases), ...listProjects(this.db).map((p) => p.name)])].sort();
+  }
+
+  /** Keep the "/" menu in Telegram up to date: built-in commands + one shortcut per project (only in your chat). */
+  async syncCommands(cfg: TgConfig): Promise<void> {
+    const shortcuts = this.projectNames(cfg).map((n) => ({ n, slug: projectSlug(n) })).filter((x): x is { n: string; slug: string } => !!x.slug)
+      .slice(0, 100 - BOT_COMMANDS.length).map((x) => ({ command: x.slug, description: `Queue a task in ${x.n}`.slice(0, 256) }));
+    const commands = [...shortcuts, ...BOT_COMMANDS];
+    const sig = JSON.stringify([cfg.allowedUserId, commands]);
+    if (kvGet(this.db, "tg_commands_sig") === sig) return;
+    const api = this.client(cfg);
+    await api.call("setMyCommands", { commands, scope: { type: "chat", chat_id: cfg.allowedUserId } });
+    kvSet(this.db, "tg_commands_sig", sig);
   }
 
   private projectPath(cfg: TgConfig, name: string | null): string | null {
@@ -338,7 +396,8 @@ export class TelegramBridge {
   private projectList(cfg: TgConfig): string {
     const names = new Set([...Object.keys(cfg.aliases), ...listProjects(this.db).map((p) => p.name)]);
     if (!names.size) return "No projects yet. Queue one task from the Mac inside a project folder (cq \"…\"), or add an alias there: cq telegram alias <name> <path>";
-    return "Projects: " + [...names].sort().map((n) => (n === cfg.defaultProject ? `${n} (default)` : n)).join(", ");
+    return "Projects (tap a shortcut to make it the default, or /shortcut <task> to queue there):\n" +
+      [...names].sort().map((n) => `${projectSlug(n) ? "/" + projectSlug(n) : "/in " + n} — ${n}${n === cfg.defaultProject ? " (default)" : ""}`).join("\n");
   }
 
   private async add(cfg: TgConfig, api: TgApi, m: TgMessage, projectName: string | null, text: string) {
@@ -414,6 +473,13 @@ export class TelegramBridge {
     if (verb === "show") return Number.isInteger(id) && id > 0 ? (await execute(lineReader(`show ${id}`), { db: this.db, cwd: paths.home, source: "telegram", env: {} })).out : "bad id";
     if (verb === "log") return this.logTail(id);
     if (verb === "resume") { setPaused(this.db, false); return "Queue resumed."; }
+    if (verb === "use") {
+      const name = data.slice(4);
+      const cfg = loadTg();
+      if (!this.projectPath(cfg, name)) return "Unknown project";
+      cfg.defaultProject = name; saveTg(cfg);
+      return `Default project is now ${name}`;
+    }
     if (verb === "perm") {
       const [, rid, choice] = data.split(":");
       const r = getRequest(this.db, Number(rid));

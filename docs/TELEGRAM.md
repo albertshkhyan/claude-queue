@@ -37,6 +37,9 @@ you (phone) ──Telegram──► api.telegram.org ◄──long polling──
 
 | Send | Effect |
 |---|---|
+| type `/` | Telegram shows the command menu, including a **shortcut for each project** (for example `/rapid_math_game`). The menu updates itself when you use a new project on the Mac. |
+| `/rapid_math_game Improve the keyboard` | Queue in that project. The shortcut alone makes it the default project. |
+| `/use` | Buttons to pick the default project |
 | any text | Queue it in the default project |
 | `/add [--after 3] [--priority high] [--read-only\|--docs-only] [--manual] text` | Queue with options |
 | `/in landing-site Fix hero spacing` | Queue in a specific project |

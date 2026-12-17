@@ -363,3 +363,38 @@ test("remote: approving on the Mac retracts the Telegram request; parallel calls
     assert.equal(JSON.parse(await bReq).hookSpecificOutput.decision.behavior, "allow", "the parallel request was still answerable");
   } finally { tg.server.close(); }
 });
+
+test("telegram: '/' menu lists commands + per-project shortcuts; shortcuts queue there; /use shows project buttons", async () => {
+  const e = setup();
+  const a = e.project("rapid-math-game");
+  const b2 = e.project("landing-site");
+  addTask(e.db, { cwd: a, prompt: "seed" });
+  addTask(e.db, { cwd: b2, prompt: "seed" });
+  const tg = await fakeTelegram();
+  try {
+    const cfg = pair(null);
+    const b = bridgeFor(e, tg.base);
+    await b.syncCommands(cfg);
+    await b.syncCommands(cfg); // unchanged → not sent again
+    const sets = tg.sent.filter((s) => s.method === "setMyCommands");
+    assert.equal(sets.length, 1);
+    const cmds = (sets[0].params.commands as { command: string }[]).map((c) => c.command);
+    assert.ok(cmds.includes("rapid_math_game") && cmds.includes("landing_site") && cmds.includes("status") && cmds.includes("away"));
+    assert.deepEqual(sets[0].params.scope, { type: "chat", chat_id: OWNER }, "project names are shown only in your own chat");
+    tg.msg("/landing_site Fix hero spacing on mobile");
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /Queued #3 in landing-site/);
+    assert.equal(mustGet(e.db, 3).project_path, mustGet(e.db, 2).project_path);
+    tg.msg("/use");
+    await b.pollOnce(cfg);
+    const pick = [...tg.sent].reverse().find((s) => s.method === "sendMessage")!;
+    const btns = (pick.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard.flat().map((x) => x.callback_data);
+    assert.deepEqual(btns, ["use:landing-site", "use:rapid-math-game"]);
+    tg.button("use:rapid-math-game");
+    await b.pollOnce(cfg);
+    assert.equal(loadTg().defaultProject, "rapid-math-game");
+    tg.msg("Improve the keyboard");
+    await b.pollOnce(loadTg()); // the real loop reloads the config before every poll
+    assert.equal(mustGet(e.db, 4).project_path, mustGet(e.db, 1).project_path);
+  } finally { tg.server.close(); }
+});
