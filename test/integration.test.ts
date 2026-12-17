@@ -74,7 +74,8 @@ test("settings merge: preserves existing hooks, idempotent, reversible, backed u
   assert.deepEqual(s.mcpServers, original.mcpServers);
   assert.equal(s.hooks.Stop.length, 2, "user's Stop hook kept, ours added once");
   assert.equal(s.hooks.Stop[0].hooks[0].command, "say done");
-  assert.deepEqual(s.hooks.PreToolUse, original.hooks.PreToolUse);
+  assert.deepEqual(s.hooks.PreToolUse[0], original.hooks.PreToolUse[0], "user's PreToolUse hook untouched");
+  assert.equal(s.hooks.PreToolUse[1].matcher, "AskUserQuestion");
   assert.equal(hooksStatus().missing.length, 0);
   uninstallHooks();
   assert.deepEqual(JSON.parse(readFileSync(settingsPath(), "utf8")), original);

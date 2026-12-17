@@ -15,6 +15,9 @@ import { execute } from "./commands.js";
 import { listTasks, transition, refreshDependencies, isPaused, viewTask, getDeps, getTask, mustGet, updateFields, type Task } from "./store.js";
 import { parseReport, buildPrompt, systemAppend } from "./report.js";
 import { gitSnapshot } from "./verify.js";
+import { createRequest, waitForAnswer, isAway, cancelSessionRequests, cancelMatchingToolRequest } from "./remote.js";
+import { loadTg } from "./telegram.js";
+import { workerStatus } from "./worker.js";
 
 process.umask(0o077);
 
@@ -33,8 +36,13 @@ async function main() {
   const db = openDb();
   try {
     const session = tx(db, () => recordHookEvent(db, event, input, process.env));
+    // The session moved on, so anything it was waiting for was decided on the Mac: retract it in Telegram.
+    if (session && ["UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionEnd"].includes(event)) cancelSessionRequests(db, session.session_id);
+    if (session && (event === "PostToolUse" || event === "PostToolUseFailure")) cancelMatchingToolRequest(db, session.session_id, String(input.tool_name ?? ""), input.tool_input);
     if (event === "UserPromptSubmit") await onPrompt(db, input);
-    else if (event === "Stop" && session) onStop(db, input, session);
+    else if (event === "PermissionRequest") await onPermission(db, input, session);
+    else if (event === "PreToolUse" && input.tool_name === "AskUserQuestion") await onAskUser(db, input, session);
+    else if (event === "Stop" && session) { if (!onStop(db, input, session)) await onAwayStop(db, input, session); }
     else if (session && ["StopFailure", "Interrupt", "SessionEnd"].includes(event)) onSessionProblem(db, event, input, session);
   } finally { db.close(); }
 }
@@ -60,8 +68,8 @@ async function onPrompt(db: DB, input: Record<string, unknown>) {
 }
 
 /** Same-session mode: on Stop, record the finished handoff task and hand over the next one. */
-function onStop(db: DB, input: Record<string, unknown>, session: SessionRow) {
-  if (session.managed_task_id || !session.project_path) return;
+function onStop(db: DB, input: Record<string, unknown>, session: SessionRow): boolean {
+  if (session.managed_task_id || !session.project_path) return false;
   const cfg = loadConfig();
   const pc = projectConfig(cfg, session.project_path);
   const lastMsg = typeof input.last_assistant_message === "string" ? input.last_assistant_message : "";
@@ -79,8 +87,8 @@ function onStop(db: DB, input: Record<string, unknown>, session: SessionRow) {
       db.prepare("UPDATE sessions SET handoff_task_id=NULL WHERE session_id=?").run(session.session_id);
     });
   }
-  if (!pc.sameSession || !cfg.auto) return;
-  if (Array.isArray(input.background_tasks) && input.background_tasks.length) return; // still working in background
+  if (!pc.sameSession || !cfg.auto) return false;
+  if (Array.isArray(input.background_tasks) && input.background_tasks.length) return false; // still working in background
 
   // 2. Claim the next task for this project and hand it to the session.
   const next = tx(db, (): Task | null => {
@@ -97,10 +105,76 @@ function onStop(db: DB, input: Record<string, unknown>, session: SessionRow) {
     }
     return r;
   });
-  if (!next) return;
+  if (!next) return false;
   const view = viewTask(db, next);
   const deps = getDeps(db, next.id).map((d) => getTask(db, d)).filter((d): d is Task => !!d).map((d) => ({ id: d.id, title: d.title, summary: d.summary, changed: d.changed_files_json ? JSON.parse(d.changed_files_json) as string[] : [] }));
   emit({ decision: "block", reason: `Next task from Claude Queue (#${next.id}). Treat it as a new user request.\n\n${systemAppend()}\n\n---\n${buildPrompt(view, deps)}` });
+  return true;
+}
+
+// ---------------------------------------------------------------- remote decisions via Telegram
+
+/**
+ * Forward to Telegram when: the bot is paired and enabled, the worker (which runs the bot) is online, and
+ * either this is a queue-run session (nobody is at its dialog) or you switched on away mode.
+ */
+function remoteEligible(db: DB): { ok: boolean; managed: boolean; ttlMs: number } {
+  const managed = !!process.env.CQ_TASK_ID;
+  const ttlMs = process.env.CQ_TEST && process.env.CQ_REMOTE_TTL_MS ? Number(process.env.CQ_REMOTE_TTL_MS) : Math.min(25, Math.max(1, loadConfig().remoteWaitMinutes)) * 60_000;
+  try {
+    const tg = loadTg();
+    if (!tg.enabled || !tg.allowedUserId) return { ok: false, managed, ttlMs };
+  } catch { return { ok: false, managed, ttlMs }; }
+  if (!workerStatus(db).online) return { ok: false, managed, ttlMs };
+  return { ok: managed || isAway(db), managed, ttlMs };
+}
+
+function origin(session: SessionRow | null) {
+  return { projectPath: session?.project_path ?? null, taskId: process.env.CQ_TASK_ID ? Number(process.env.CQ_TASK_ID) : null, client: session?.client ?? null };
+}
+
+async function onPermission(db: DB, input: Record<string, unknown>, session: SessionRow | null) {
+  const el = remoteEligible(db);
+  if (!el.ok) return; // no decision: normal dialog (interactive) / denied (headless)
+  const o = origin(session);
+  const id = createRequest(db, { kind: "permission", sessionId: String(input.session_id ?? ""), taskId: o.taskId, projectPath: o.projectPath, ttlMs: el.ttlMs,
+    payload: { tool_name: String(input.tool_name ?? "tool"), tool_input: (input.tool_input ?? {}) as Record<string, unknown>, client: o.client } });
+  const ans = (await waitForAnswer(db, id)) as { decision?: string; message?: string } | null;
+  if (ans?.decision === "allow") {
+    emit({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+  } else if (ans?.decision === "deny") {
+    emit({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: ans.message ? `The user denied this from their phone and said: ${ans.message}` : "The user denied this from their phone." } } });
+  } else if (el.managed) {
+    emit({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "No answer from the user (they are away). Do not retry this action; finish what you can and report outcome needs_input." } } });
+  }
+  // interactive + no answer: no output, the dialog on the Mac stays open
+}
+
+async function onAskUser(db: DB, input: Record<string, unknown>, session: SessionRow | null) {
+  const el = remoteEligible(db);
+  if (!el.ok) return;
+  const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;
+  const questions = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+  if (!questions.length) return;
+  const o = origin(session);
+  const id = createRequest(db, { kind: "question", sessionId: String(input.session_id ?? ""), taskId: o.taskId, projectPath: o.projectPath, ttlMs: el.ttlMs, payload: { questions, client: o.client } });
+  const ans = (await waitForAnswer(db, id)) as { answers?: Record<string, string> } | null;
+  if (ans?.answers) {
+    emit({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...toolInput, answers: ans.answers } } });
+  }
+}
+
+/** Away mode: when your interactive session finishes a turn, send its last message; your reply continues the conversation. */
+async function onAwayStop(db: DB, input: Record<string, unknown>, session: SessionRow) {
+  if (session.managed_task_id || process.env.CQ_TASK_ID) return;
+  if (!loadConfig().remoteAwayStop) return;
+  const el = remoteEligible(db);
+  if (!el.ok) return;
+  const msg = typeof input.last_assistant_message === "string" ? input.last_assistant_message : "";
+  if (!msg.trim()) return;
+  const id = createRequest(db, { kind: "stop", sessionId: session.session_id, taskId: null, projectPath: session.project_path, ttlMs: el.ttlMs, payload: { message: msg.slice(0, 6000), client: session.client } });
+  const ans = (await waitForAnswer(db, id)) as { reply?: string } | null;
+  if (ans?.reply) emit({ decision: "block", reason: `The user replied from their phone (Telegram): ${ans.reply}` });
 }
 
 function onSessionProblem(db: DB, event: string, input: Record<string, unknown>, session: SessionRow) {

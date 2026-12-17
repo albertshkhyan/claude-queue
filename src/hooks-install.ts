@@ -3,7 +3,9 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { installRoot, paths, ensureHome } from "./paths.js";
 
-export const HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PostToolUse", "PermissionRequest", "Notification", "Stop", "StopFailure", "Interrupt", "SessionEnd"] as const;
+export const HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Notification", "Stop", "StopFailure", "Interrupt", "SessionEnd"] as const;
+/** Hooks that may wait for your answer from Telegram need a long timeout (they return immediately otherwise). */
+const LONG_WAIT = new Set(["PermissionRequest", "PreToolUse", "Stop"]);
 const MARKER = "claude-queue-hook";
 
 export function claudeDir(): string { return process.env.CQ_CLAUDE_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"); }
@@ -74,8 +76,9 @@ export function installHooks(): { backup: string | null; events: string[] } {
   s.hooks ??= {};
   const cmd = hookCommand();
   for (const ev of HOOK_EVENTS) {
-    const entry: HookEntry = { hooks: [{ type: "command", command: cmd, timeout: ev === "UserPromptSubmit" ? 30 : 10 }] };
+    const entry: HookEntry = { hooks: [{ type: "command", command: cmd, timeout: LONG_WAIT.has(ev) ? 1560 : ev === "UserPromptSubmit" ? 30 : 10 }] };
     if (ev === "PostToolUse" || ev === "PermissionRequest") entry.matcher = "*";
+    if (ev === "PreToolUse") entry.matcher = "AskUserQuestion";
     (s.hooks[ev] ??= []).push(entry);
   }
   write(s);

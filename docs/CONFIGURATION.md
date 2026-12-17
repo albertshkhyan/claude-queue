@@ -22,6 +22,8 @@ The config file is `~/.claude-queue/config.json` (0600). Change it with `cq sett
 | `notifications` | `true` | macOS notifications. |
 | `dashboardPort` | `7377` | The dashboard listens on 127.0.0.1 only. |
 | `keepAwake` | `"tasks"` | macOS `caffeinate -i -s`: `"tasks"` while a task runs, `"always"` while the worker runs (needed for Telegram), `"off"`. |
+| `remoteWaitMinutes` | `15` | How long a hook waits for your answer from Telegram (1 to 25). No answer: queue tasks are denied, interactive dialogs stay open. |
+| `remoteAwayStop` | `true` | In away mode, send "Claude finished a turn" messages that you can reply to. |
 | `interceptQueueCommand` | `true` | Handle `/queue …` in the UserPromptSubmit hook. |
 | `allowNestedEnqueue` | `false` | Let a queued task add tasks to the queue. |
 | `projects` | `{}` | Per-project overrides keyed by absolute path (see below). |

@@ -11,7 +11,7 @@ cq add --file ~/Downloads/reference.png "Implement the missing Infinite Rise ass
 
 - **Storage:** SQLite (`node:sqlite`, built into Node 22.5+, no native modules). Lives in `~/.claude-queue/` with mode 0700.
 - **Execution:** the official Claude Code CLI, `claude -p --output-format stream-json`. The prompt goes on stdin and never through a shell. Each task gets its own session id, and answers, retries and interrupted runs `--resume` that same session.
-- **Detection:** Claude Code hooks (SessionStart, UserPromptSubmit, PostToolUse, PermissionRequest, Notification, Stop, StopFailure, Interrupt, SessionEnd) record whether *your* interactive sessions are busy. The worker never starts in a project where one is busy.
+- **Detection:** Claude Code hooks (SessionStart, UserPromptSubmit, PreToolUse on AskUserQuestion, PostToolUse, PermissionRequest, Notification, Stop, StopFailure, Interrupt, SessionEnd) record whether *your* interactive sessions are busy. The worker never starts in a project where one is busy.
 - **Dashboard:** a page served by a small Node server bound to `127.0.0.1`, protected by a token, with live updates. It has no build step.
 - **No** Redis, Docker, cloud services or extra billing. Nothing bypasses permissions.
 
@@ -37,7 +37,7 @@ Restart open Claude Code sessions (terminal, VS Code, Cursor) afterwards so they
 
 ### Allow the tools unattended tasks need
 
-Headless runs (`-p`) cannot show permission prompts. A tool that isn't allowed is **denied**, and the task stops as `WAITING_FOR_APPROVAL (permission)`, so nothing is approved automatically. Allow what your projects routinely need in `~/.claude/settings.json` (`permissions.allow`) or in the queue's config:
+Headless runs (`-p`) cannot show permission prompts. With the Telegram bot on, each request is sent to your phone to allow once or deny ([docs/TELEGRAM.md](docs/TELEGRAM.md)). Without it, or with no answer in time, a tool that isn't allowed is **denied** and the task stops as `WAITING_FOR_APPROVAL (permission)`. Nothing is ever approved automatically. Allow what your projects routinely need in `~/.claude/settings.json` (`permissions.allow`) or in the queue's config:
 
 ```bash
 cq settings allowedTools '["Bash(npm test:*)","Bash(npm run:*)","Bash(git status:*)","Bash(git diff:*)","Bash(xcodebuild:*)","Bash(swift build:*)"]'
@@ -52,7 +52,7 @@ File edits are allowed by the default `permissionMode: "acceptEdits"`. `bypassPe
 | Terminal (any, e.g. a second one while Claude works) | `cq "prompt"`, `cq add …`, `cq list`, `cq status`, `cq pause`, `cq resume` |
 | Claude Code CLI, VS Code or Cursor chat | `/queue prompt`, `/queue list` and so on. The UserPromptSubmit hook handles these without using model tokens. If the hooks aren't installed, the `/queue` skill handles them. |
 | Browser | `cq dashboard` opens `http://127.0.0.1:7377/#token=…` |
-| Phone (away from the Mac) | Telegram bot: send a message to queue it, reply to questions, tap Retry/Accept/Skip. Setup: `cq telegram setup` (see [docs/TELEGRAM.md](docs/TELEGRAM.md)) |
+| Phone (away from the Mac) | Telegram bot: send a message to queue it, **approve permissions and answer Claude's questions** (queue tasks always; your own VS Code/Cursor sessions in `/away` mode), tap Retry/Accept/Skip. Setup: `cq telegram setup` (see [docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 
 ### Commands
 
@@ -63,7 +63,7 @@ cq list [--all|--project DIR] · status · history [query] · show ID · logs ID
 cq start · pause · resume · stop [--yes] · next          (next = run one task when auto is off)
 cq remove|cancel ID · retry ID · skip ID · hold ID · release ID · approve ID [answer] · answer ID text · accept ID
 cq priority ID [level] · move ID POS · edit ID <prompt>|--prompt-file F · deps ID 3,4|none
-cq auto on|off · verify on|off · on-error pause|continue · settings [KEY [JSON]]
+cq auto on|off · verify on|off · on-error pause|continue · away on|off · settings [KEY [JSON]]
 cq clear [--pending --yes] · recover · backup · doctor · dashboard
 cq worker run|start|stop|status · hooks install|uninstall|status · launchd install|uninstall|status
 cq telegram setup|status|test|enable|disable|unpair|default NAME|alias NAME PATH|notify KIND on|off
@@ -106,4 +106,4 @@ Failures: network, server or crash errors **with no file changes** are retried a
 
 ## Tests
 
-`npm test` runs 36 tests against a mock `claude` binary (`test/fixtures/mock-claude.mjs`), so they use no Claude usage. They cover FIFO and priority order, dependencies and cycles, pause and resume, locking, duplicate prevention, recovery, approvals, persistence, attachments, project isolation, hook recursion, 16 parallel submissions, cancellation, hostile prompt text, settings merging, dashboard security, and the Telegram bot against a fake Bot API.
+`npm test` runs 42 tests against a mock `claude` binary (`test/fixtures/mock-claude.mjs`), so they use no Claude usage. They cover FIFO and priority order, dependencies and cycles, pause and resume, locking, duplicate prevention, recovery, approvals, persistence, attachments, project isolation, hook recursion, 16 parallel submissions, cancellation, hostile prompt text, settings merging, dashboard security, and the Telegram bot and remote approvals against a fake Bot API.

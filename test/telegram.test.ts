@@ -222,3 +222,144 @@ test("telegram e2e: the worker's built-in bot queues a phone message, runs it an
     await run;
   } finally { delete process.env.CQ_TELEGRAM_API; tg.server.close(); }
 });
+
+// ------------------------------------------------------------------ remote approvals
+
+import { spawn } from "node:child_process";
+import { join as pjoin } from "node:path";
+import { installRoot } from "../src/paths.js";
+import { setAway } from "../src/remote.js";
+
+function hookProc(input: Record<string, unknown>, env: Record<string, string> = {}) {
+  const c = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", pjoin(installRoot(), "dist", "src", "hook.js")], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  c.stdout.on("data", (d) => { out += d; });
+  c.stdin.end(JSON.stringify(input));
+  return new Promise<string>((res) => c.on("close", () => res(out)));
+}
+
+async function remoteSetup() {
+  const e = setup({ verify: false });
+  const p = e.project("app");
+  addTask(e.db, { cwd: p, prompt: "seed" });
+  const tg = await fakeTelegram();
+  const cfg = pair("app");
+  const { Worker } = await import("../src/worker.js");
+  new Worker(e.db, { log: () => {} }).register(); // worker "online" (the bot lives in the worker)
+  const b = bridgeFor(e, tg.base);
+  /** Flush requests until a sent message matches, then return its callback buttons. */
+  const waitFor = async (re: RegExp) => {
+    for (let i = 0; i < 100; i++) {
+      await b.flushRequests(cfg);
+      const m = tg.sent.find((s) => s.method === "sendMessage" && re.test(String(s.params.text)));
+      if (m) return m;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error("no message matching " + re);
+  };
+  const msgIdOf = (m: Sent) => 1000 + tg.sent.filter((s) => s.method === "sendMessage").indexOf(m) + 1;
+  return { e, p, tg, cfg, b, waitFor, msgIdOf };
+}
+
+test("remote: a queue task's permission request is approved from Telegram (allow once)", async () => {
+  const { p, tg, cfg, b, waitFor } = await remoteSetup();
+  try {
+    const out = hookProc({ hook_event_name: "PermissionRequest", session_id: "q1", cwd: p, tool_name: "Bash", tool_input: { command: "npm test" } }, { CQ_TASK_ID: "1" });
+    const m = await waitFor(/🔐 Permission request — queue task #1/);
+    assert.match(String(m.params.text), /npm test/);
+    const allow = (m.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0][0].callback_data;
+    tg.button(allow);
+    await b.pollOnce(cfg);
+    const res = JSON.parse(await out);
+    assert.deepEqual(res.hookSpecificOutput, { hookEventName: "PermissionRequest", decision: { behavior: "allow" } });
+    tg.button(allow); // pressing again does nothing
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /already/);
+  } finally { tg.server.close(); }
+});
+
+test("remote: interactive sessions are forwarded only in away mode; a text reply denies with instructions", async () => {
+  const { e, p, tg, cfg, b, waitFor, msgIdOf } = await remoteSetup();
+  try {
+    const t0 = Date.now();
+    const quick = await hookProc({ hook_event_name: "PermissionRequest", session_id: "i1", cwd: p, tool_name: "Bash", tool_input: { command: "rm -rf build" } });
+    assert.equal(quick, "", "not away: no decision, the normal dialog shows");
+    assert.ok(Date.now() - t0 < 5000);
+    setAway(e.db, true);
+    const out = hookProc({ hook_event_name: "PermissionRequest", session_id: "i1", cwd: p, tool_name: "Bash", tool_input: { command: "rm -rf build" } });
+    const m = await waitFor(/🔐 Permission request — your/);
+    tg.msg("No, use npm run clean instead", { reply_to_message: { message_id: msgIdOf(m) } });
+    await b.pollOnce(cfg);
+    const res = JSON.parse(await out);
+    assert.equal(res.hookSpecificOutput.decision.behavior, "deny");
+    assert.match(res.hookSpecificOutput.decision.message, /npm run clean/);
+  } finally { tg.server.close(); }
+});
+
+test("remote: AskUserQuestion is answered from Telegram (button + typed answer)", async () => {
+  const { e, p, tg, cfg, b, waitFor, msgIdOf } = await remoteSetup();
+  try {
+    setAway(e.db, true);
+    const questions = [
+      { question: "Which palette?", header: "Colors", options: [{ label: "Blue" }, { label: "Orange" }], multiSelect: false },
+      { question: "Animation speed?", header: "Speed", options: [{ label: "Fast" }, { label: "Slow" }], multiSelect: false },
+    ];
+    const out = hookProc({ hook_event_name: "PreToolUse", session_id: "i2", cwd: p, tool_name: "AskUserQuestion", tool_input: { questions } });
+    const q1 = await waitFor(/Which palette\?/);
+    const q2 = await waitFor(/Animation speed\?/);
+    tg.button((q1.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[1][0].callback_data); // Orange
+    tg.msg("Medium, about 250ms", { reply_to_message: { message_id: msgIdOf(q2) } });
+    await b.pollOnce(cfg);
+    const res = JSON.parse(await out);
+    assert.equal(res.hookSpecificOutput.permissionDecision, "allow");
+    assert.deepEqual(res.hookSpecificOutput.updatedInput.answers, { "Which palette?": "Orange", "Animation speed?": "Medium, about 250ms" });
+    assert.deepEqual(res.hookSpecificOutput.updatedInput.questions, questions);
+  } finally { tg.server.close(); }
+});
+
+test("remote: away mode forwards a finished turn; replying continues the session (Stop block)", async () => {
+  const { e, p, tg, cfg, b, waitFor, msgIdOf } = await remoteSetup();
+  try {
+    setAway(e.db, true);
+    const out = hookProc({ hook_event_name: "Stop", session_id: "i3", cwd: p, stop_hook_active: false, background_tasks: [], last_assistant_message: "Should I also update the tests?" });
+    const m = await waitFor(/💬 Claude finished a turn/);
+    assert.match(String(m.params.text), /update the tests\?/);
+    tg.msg("Yes, update them", { reply_to_message: { message_id: msgIdOf(m) } });
+    await b.pollOnce(cfg);
+    const res = JSON.parse(await out);
+    assert.equal(res.decision, "block");
+    assert.match(res.reason, /Yes, update them/);
+  } finally { tg.server.close(); }
+});
+
+test("remote: no answer in time → queue task is denied (never auto-approved), interactive gets no decision", async () => {
+  const { e, p, tg, cfg, b } = await remoteSetup();
+  try {
+    const env = { CQ_REMOTE_TTL_MS: "800" };
+    const managed = JSON.parse(await hookProc({ hook_event_name: "PermissionRequest", session_id: "q9", cwd: p, tool_name: "Bash", tool_input: { command: "npm publish" } }, { ...env, CQ_TASK_ID: "1" }));
+    assert.equal(managed.hookSpecificOutput.decision.behavior, "deny");
+    setAway(e.db, true);
+    assert.equal(await hookProc({ hook_event_name: "PermissionRequest", session_id: "i9", cwd: p, tool_name: "Bash", tool_input: { command: "ls" } }, env), "");
+    await b.flushRequests(cfg);
+    assert.ok(tg.sent.some((s) => /expired/.test(String(s.params.text))));
+  } finally { tg.server.close(); }
+});
+
+test("remote: approving on the Mac retracts the Telegram request; parallel calls stay open", async () => {
+  const { e, p, tg, cfg, b, waitFor } = await remoteSetup();
+  try {
+    setAway(e.db, true);
+    const a = hookProc({ hook_event_name: "PermissionRequest", session_id: "i5", cwd: p, tool_name: "Bash", tool_input: { command: "npm run build" } });
+    const bReq = hookProc({ hook_event_name: "PermissionRequest", session_id: "i5", cwd: p, tool_name: "WebFetch", tool_input: { url: "https://example.com" } });
+    await waitFor(/npm run build/);
+    await waitFor(/example\.com/);
+    await hookProc({ hook_event_name: "PostToolUse", session_id: "i5", cwd: p, tool_name: "Bash", tool_input: { command: "npm run build" }, tool_response: {} });
+    assert.equal(await a, "", "the Mac decided; the hook leaves no decision");
+    await b.flushRequests(cfg);
+    assert.ok(tg.sent.some((s) => /handled on the Mac/.test(String(s.params.text))));
+    const web = tg.sent.find((s) => /example\.com/.test(String(s.params.text)))!;
+    tg.button((web.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0][0].callback_data);
+    await b.pollOnce(cfg);
+    assert.equal(JSON.parse(await bReq).hookSpecificOutput.decision.behavior, "allow", "the parallel request was still answerable");
+  } finally { tg.server.close(); }
+});

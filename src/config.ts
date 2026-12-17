@@ -41,6 +41,10 @@ export interface Config {
   dashboardPort: number;
   /** macOS sleep prevention via caffeinate: "tasks" while a task runs, "always" while the worker runs (needed to receive Telegram messages), "off". */
   keepAwake: "off" | "tasks" | "always";
+  /** How long a hook waits for your answer from Telegram (permission, question, away-mode reply). Max 25. */
+  remoteWaitMinutes: number;
+  /** In away mode, forward "Claude finished a turn" from interactive sessions so you can reply from Telegram. */
+  remoteAwayStop: boolean;
   /** Handle `/queue …` prompts in the UserPromptSubmit hook (no model tokens used). */
   interceptQueueCommand: boolean;
   /** Allow a managed task to enqueue further tasks (default false: prevents runaway self-enqueueing). */
@@ -81,6 +85,8 @@ export const DEFAULT_CONFIG: Config = {
   allowNestedEnqueue: false,
   interceptQueueCommand: true,
   keepAwake: "tasks",
+  remoteWaitMinutes: 15,
+  remoteAwayStop: true,
   projects: {},
 };
 
@@ -99,6 +105,7 @@ export function validateConfig(c: Config): string[] {
   if (modes.some((m) => (m as string) === "bypassPermissions")) errs.push("permissionMode bypassPermissions is not allowed");
   if (!["pause", "continue"].includes(c.onError)) errs.push("onError must be pause|continue");
   if (!["off", "tasks", "always"].includes(c.keepAwake)) errs.push("keepAwake must be off|tasks|always");
+  if (!(c.remoteWaitMinutes >= 1 && c.remoteWaitMinutes <= 25)) errs.push("remoteWaitMinutes must be 1..25");
   if (c.maxRetries < 0 || c.maxRetries > 10) errs.push("maxRetries must be 0..10");
   return errs;
 }

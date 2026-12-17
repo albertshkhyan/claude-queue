@@ -27,7 +27,7 @@ export const COMMANDS = [
   "add", "list", "ls", "status", "start", "next", "pause", "resume", "stop", "remove", "rm", "cancel", "retry", "skip",
   "priority", "move", "edit", "deps", "history", "clear", "logs", "show", "projects", "sessions", "dashboard", "settings",
   "doctor", "help", "auto", "verify", "on-error", "approve", "answer", "accept", "hold", "release", "worker", "recover",
-  "hooks", "launchd", "backup", "telegram",
+  "hooks", "launchd", "backup", "telegram", "away",
 ];
 
 const ICON: Record<Status, string> = {
@@ -263,6 +263,14 @@ async function dispatch(cmd: string, r: Reader, ctx: Ctx): Promise<Out> {
       const s = listSessions(db);
       return ok(s.length ? s.map((x) => `${x.session_id.slice(0, 8)} ${x.state.padEnd(11)} ${x.managed_task_id ? `queue #${x.managed_task_id}` : (x.client ?? "interactive")} ${x.project_path ?? x.cwd ?? ""} (${ago(x.last_event_at)} ago, ${x.last_event})`).join("\n") : "No sessions observed by hooks yet (install hooks: cq hooks install).", s);
     }
+    case "away": {
+      const { setAway, isAway } = await import("./remote.js");
+      const v = r.next();
+      if (v === undefined) return ok(`away mode ${isAway(db) ? "on" : "off"}`);
+      if (v !== "on" && v !== "off") return bad("usage: away on|off");
+      setAway(db, v === "on");
+      return ok(v === "on" ? "away mode on: permission requests, questions and finished turns of your interactive sessions go to Telegram (worker must be running)" : "away mode off");
+    }
     case "auto": return toggle("auto", r.next(), (c, v) => { c.auto = v; });
     case "verify": return toggle("verify", r.next(), (c, v) => { c.verify = v; });
     case "on-error": {
@@ -421,7 +429,7 @@ export function help(): Out {
   cq remove|retry|skip|hold|release ID                 task control
   cq approve ID [answer] | cq accept ID                answer a question / accept after review
   cq priority ID [low|normal|high|urgent|N] | cq move ID POS | cq edit ID <prompt> | cq deps ID 3,4|none
-  cq auto on|off | verify on|off | on-error pause|continue | settings [KEY [JSON]]
+  cq auto on|off | verify on|off | on-error pause|continue | away on|off | settings [KEY [JSON]]
   cq clear [--pending --yes] | cq recover | cq backup | cq doctor | cq dashboard
   cq worker run|start|stop|status | cq hooks install|uninstall|status | cq launchd install|uninstall|status
   cq telegram setup|status|test|enable|disable|default NAME|alias NAME PATH   remote control from your phone

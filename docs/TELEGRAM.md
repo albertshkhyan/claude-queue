@@ -46,16 +46,41 @@ you (phone) ──Telegram──► api.telegram.org ◄──long polling──
 | **reply** to a "❓ Claude asks…" message | Your reply is the answer, and Claude continues the **same session** |
 | `/approve 5 [answer]` · `/accept 5` · `/retry 5` · `/skip 5` · `/cancel 5` | Decisions (the buttons under notifications do the same) |
 | `/pause` · `/resume` · `/next` · `/stop yes` | Queue control (`/stop` asks you to confirm) |
+| `/away` · `/back` · `/requests` | Forward approvals from your own sessions on or off · list open requests |
 | `/priority 5 urgent` · `/move 5 1` · `/hold 5` · `/release 5` | Reordering |
 
-Notifications (switch each on or off with `cq telegram notify <kind> on|off`):
+Task notifications (switch each on or off with `cq telegram notify <kind> on|off`):
 - ✅ done: summary, number of changed files, check results. **completed**
 - ❌ failed / ⚠️ interrupted / ⏸ queue paused, with Retry, Skip, Accept and Log buttons. **failed**
 - ❓ question / 🔐 permission / 👀 review / 🟡 manual approval / ⛔ blocked, with buttons. **attention**
 - 📭 queue empty. **queueEmpty**
 - ▶️ task started. **started**, off by default.
 
-**Permissions can't be granted from the phone.** If a task stops with 🔐, either add the tool to `allowedTools` the next time you're at the Mac, or skip the task. Pressing "Continue" without granting the permission will usually just hit the same wall again.
+## Approving permissions and answering Claude from your phone
+
+This uses Claude Code's official hooks. **PermissionRequest** lets a hook answer allow or deny. **PreToolUse** on `AskUserQuestion` lets a hook supply the answers. **Stop** with `decision: "block"` keeps Claude going with your reply.
+
+| Situation | What arrives in Telegram | What you do |
+|---|---|---|
+| A **queue task** needs a permission (always forwarded while the bot is on) | 🔐 Permission request, with the exact command, file or URL | **✅ Allow once** or **❌ Deny**, or reply with text to deny and tell Claude what to do instead |
+| A **queue task** or an **away-mode session** asks a multiple-choice question | ❓ with one button per option (one message per question) | Tap an option or reply with your own answer. The task continues when every question has an answer. |
+| **Away mode:** your own VS Code, Cursor or terminal session needs a permission | 🔐 as above | Same. On VS Code and Cursor, the dialog on the Mac stays open too, and whichever answers first wins. |
+| **Away mode:** your session finishes a turn, for example with a question in plain text | 💬 Claude's last message | Reply to continue the conversation in that same session, or tap **Done** |
+
+Turn away mode on and off:
+- from your phone: `/away` and `/back`
+- on the Mac: `cq away on` and `cq away off`
+
+Send `/back` (or run `cq away off`) when you're at the Mac again. Otherwise every finished turn waits up to `remoteWaitMinutes` for an answer from your phone before it finishes.
+
+Rules:
+- "Allow" always means **this one call**. It never adds a permanent rule, and nothing is approved automatically.
+- **No answer within `remoteWaitMinutes`** (default 15, at most 25): queue tasks treat it as **denied** and stop as "needs input". In interactive sessions the dialog simply stays open on the Mac.
+- If you decide on the Mac first, the Telegram message is withdrawn ("handled on the Mac"). Buttons on old or expired messages do nothing.
+- Forwarding needs the worker to be running, because the bot lives inside it. When the worker is off, everything uses the normal dialogs.
+- **Privacy:** the commands, file paths and URLs Claude wants to use, and Claude's messages in away mode, are sent to Telegram.
+
+**Permanent permissions are only changed on the Mac.** If you keep allowing the same command, add it to `allowedTools` (or `permissions.allow` in `~/.claude/settings.json`) so it isn't asked again.
 
 ## Commands on the Mac
 
@@ -73,4 +98,4 @@ Prompts, summaries and error messages travel through Telegram's servers. Bot cha
 
 ## Verification status
 
-The bot was tested here against a fake Bot API server: pairing, ignoring strangers and groups, queueing, `/in`, refusing paths and Mac-only commands, photo attachments, notifications with buttons, answering by reply in the same session, never handling a message twice after a restart, and a worker-plus-bot run from start to finish. It has **not** been run against the real api.telegram.org from your Mac yet. The first `cq telegram setup` is that test.
+The bot was tested here against a fake Bot API server: pairing, ignoring strangers and groups, queueing, `/in`, refusing paths and Mac-only commands, photo attachments, notifications with buttons, answering by reply in the same session, never handling a message twice after a restart, and a worker-plus-bot run from start to finish, and remote approvals: queue-task permission allowed from a button, an interactive session forwarded only in away mode, deny with instructions by reply, multiple-choice questions answered by button and by typed text, a reply continuing an away-mode session, expiry turning into a denial for queue tasks only, and requests decided on the Mac being withdrawn while parallel requests stay answerable. It has **not** been run against the real api.telegram.org from your Mac yet. The first `cq telegram setup` is that test.

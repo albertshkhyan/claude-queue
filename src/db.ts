@@ -109,6 +109,24 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 `;
 
+const REMOTE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS remote_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  session_id TEXT,
+  task_id INTEGER,
+  project_path TEXT,
+  payload TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  answer TEXT,
+  tg_message_ids TEXT,
+  closed_noted INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_requests_status ON remote_requests(status);
+`;
+
 export function openDb(file = paths.db): DB {
   ensureHome();
   const fresh = !existsSync(file);
@@ -118,6 +136,7 @@ export function openDb(file = paths.db): DB {
   db.exec("PRAGMA foreign_keys=ON;");
   db.exec("PRAGMA synchronous=NORMAL;");
   db.exec(SCHEMA);
+  db.exec(REMOTE_SCHEMA);
   const row = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value?: string } | undefined;
   if (!row) db.prepare("INSERT INTO meta(key,value) VALUES('schema_version',?)").run(String(SCHEMA_VERSION));
   if (fresh) for (const f of [file, file + "-wal", file + "-shm"]) { try { chmodSync(f, 0o600); } catch { /* may not exist yet */ } }

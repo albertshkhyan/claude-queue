@@ -21,6 +21,7 @@ import {
   transition, setPaused, QueueError,
 } from "./store.js";
 import { storeAttachments } from "./attachments.js";
+import { pendingRequests, answerRequest, getRequest, closedUnnoted, isAway, setAway, describeToolCall, type RemoteRequest } from "./remote.js";
 
 export interface TgConfig {
   token: string;
@@ -128,6 +129,10 @@ Decide (or use the buttons under notifications)
   reply to a question notification → your answer continues the same Claude session
   /approve 5 [answer] · /accept 5 · /retry 5 · /skip 5 · /cancel 5
 
+Away mode (approve permissions and answer Claude in your own VS Code/Cursor/terminal sessions)
+  /away → forward permission requests, questions and finished turns here · /back → stop forwarding
+  Queue tasks always forward permission requests and questions here.
+
 Queue
   /pause · /resume · /next · /stop (asks to confirm)
 
@@ -158,6 +163,7 @@ export class TelegramBridge {
 
   /** Main loop: poll updates, then flush notifications. Survives network errors with backoff. */
   async run(): Promise<void> {
+    void this.fastLoop();
     let backoff = 1000;
     while (!this.stopped) {
       let cfg: TgConfig;
@@ -165,7 +171,6 @@ export class TelegramBridge {
       if (!cfg.enabled || !cfg.token || !cfg.allowedUserId) { await this.sleep(5000); continue; }
       try {
         await this.pollOnce(cfg);
-        await this.flushNotifications(cfg);
         backoff = 1000;
       } catch (e) {
         if (this.stopped) break;
@@ -175,6 +180,20 @@ export class TelegramBridge {
         await this.sleep(err.retryAfter ? err.retryAfter * 1000 : backoff);
         backoff = Math.min(60_000, backoff * 2);
       }
+    }
+  }
+
+  /** Sends notifications and approval requests within ~1 s, independent of the long poll. */
+  private async fastLoop() {
+    while (!this.stopped) {
+      try {
+        const cfg = loadTg();
+        if (cfg.enabled && cfg.token && cfg.allowedUserId) {
+          await this.flushRequests(cfg);
+          await this.flushNotifications(cfg);
+        }
+      } catch (e) { this.log(`telegram send: ${(e as Error).message}`); await this.sleep(3000); }
+      await this.sleep(1000);
     }
   }
 
@@ -205,7 +224,12 @@ export class TelegramBridge {
       if (!this.authorized(cfg, q.from.id, "private")) { await api.call("answerCallbackQuery", { callback_query_id: q.id, text: "Not allowed" }); return; }
       const reply = await this.onButton(q.data ?? "");
       await api.call("answerCallbackQuery", { callback_query_id: q.id, text: clip(reply.split("\n")[0], 190) });
-      if (q.message) await this.send(api, q.message.chat.id, reply);
+      const quiet = /^(perm|ask|stopdone):/.test(q.data ?? "");
+      if (quiet && q.message) {
+        // Remove the buttons so a decision can't be made twice; show what was decided.
+        await api.call("editMessageReplyMarkup", { chat_id: q.message.chat.id, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+        await this.send(api, q.message.chat.id, reply);
+      } else if (q.message) await this.send(api, q.message.chat.id, reply);
       return;
     }
     const m = u.message;
@@ -232,6 +256,11 @@ export class TelegramBridge {
     const text = (m.text ?? m.caption ?? "").trim();
     const hasFile = !!(m.photo?.length || m.document);
 
+    // Reply to an approval/question/away message → answer that request.
+    if (m.reply_to_message && text && !text.startsWith("/")) {
+      const ref = kvGet(this.db, `tgreq:${m.reply_to_message.message_id}`);
+      if (ref) return { text: this.replyToRequest(ref, text) };
+    }
     // Reply to a notification about a task → answer it.
     if (m.reply_to_message && text && !text.startsWith("/")) {
       const tid = Number(kvGet(this.db, `tgmsg:${m.reply_to_message.message_id}`) ?? 0);
@@ -264,6 +293,12 @@ export class TelegramBridge {
         return { text: `Default project is now ${rest}` };
       }
       case "projects": return { text: this.projectList(cfg) };
+      case "away": setAway(this.db, true); return { text: "🛫 Away mode ON. Permission requests, questions and finished turns from your interactive Claude sessions on the Mac come here (only while the worker runs). /back to stop." };
+      case "back": setAway(this.db, false); return { text: "🏠 Away mode OFF. Interactive sessions use the normal dialogs on the Mac again. Queue tasks still ask here." };
+      case "requests": {
+        const p = pendingRequests(this.db);
+        return { text: p.length ? p.map((r) => `#r${r.id} ${r.kind} · ${basename(r.project_path ?? "")} · expires ${new Date(r.expires_at).toLocaleTimeString()}`).join("\n") : "No pending requests." };
+      }
       case "log": case "logs": {
         const id = Number(restParts[0]?.replace("#", ""));
         if (!Number.isInteger(id) || id <= 0) return { text: "Usage: /log <id>" };
@@ -287,7 +322,8 @@ export class TelegramBridge {
       default: {
         if (!PASSTHROUGH.has(cmd)) return { text: `Unknown or Mac-only command /${cmd}. Send /help.` };
         const r = await execute(lineReader(`${cmd} ${cmd === "list" || cmd === "history" ? "--all " : ""}${rest}`), { db: this.db, cwd: ctxCwd, source: "telegram", env: {} });
-        return { text: r.out || "(no output)" };
+        const extra = cmd === "status" ? `\naway mode: ${isAway(this.db) ? "ON (/back to stop)" : "off (/away to forward approvals from your own sessions)"}` : "";
+        return { text: (r.out || "(no output)") + extra };
       }
     }
   }
@@ -378,6 +414,20 @@ export class TelegramBridge {
     if (verb === "show") return Number.isInteger(id) && id > 0 ? (await execute(lineReader(`show ${id}`), { db: this.db, cwd: paths.home, source: "telegram", env: {} })).out : "bad id";
     if (verb === "log") return this.logTail(id);
     if (verb === "resume") { setPaused(this.db, false); return "Queue resumed."; }
+    if (verb === "perm") {
+      const [, rid, choice] = data.split(":");
+      const r = getRequest(this.db, Number(rid));
+      if (!r || r.kind !== "permission") return "Unknown request";
+      if (choice !== "allow" && choice !== "deny") return "Unknown choice";
+      return answerRequest(this.db, r.id, { decision: choice }) ? (choice === "allow" ? "✅ Allowed (this one time)." : "❌ Denied.") : "This request already expired or was answered.";
+    }
+    if (verb === "ask") {
+      const [, rid, qi, oi] = data.split(":");
+      return this.answerQuestion(Number(rid), Number(qi), { option: Number(oi) });
+    }
+    if (verb === "stopdone") {
+      return answerRequest(this.db, Number(data.split(":")[1]), { done: true }) ? "OK, Claude stays stopped." : "Already handled.";
+    }
     if (!["accept", "retry", "skip", "approve", "cancel"].includes(verb) || !Number.isInteger(id) || id <= 0) return "Unknown button";
     return this.act(verb, id);
   }
@@ -398,6 +448,78 @@ export class TelegramBridge {
       } catch { /* skip */ }
     }
     return clip(`#${id} ${t.title} — last activity:\n` + lines.slice(-25).join("\n"));
+  }
+
+  // ---------------------------------------------------------------- approval requests
+
+  async flushRequests(cfg: TgConfig): Promise<void> {
+    const api = this.client(cfg);
+    for (const r of closedUnnoted(this.db)) {
+      if (!r.tg_message_ids && r.status === "cancelled") continue; // never shown, nothing to retract
+      await this.send(api, cfg.allowedUserId!, r.status === "cancelled"
+        ? `☑️ Request r${r.id} (${r.kind}) was handled on the Mac.`
+        : `⌛ Request r${r.id} (${r.kind}) expired without an answer${r.task_id ? ` — queue task #${r.task_id} treats it as denied` : " — the dialog is still open on the Mac"}.`);
+    }
+    for (const r of pendingRequests(this.db)) {
+      if (r.tg_message_ids) continue;
+      const ids: Record<string, number> = {};
+      for (const m of this.renderRequest(r)) {
+        const res = await api.call<{ message_id: number }>("sendMessage", { chat_id: cfg.allowedUserId, text: clip(m.text), disable_web_page_preview: true, ...(m.buttons ? { reply_markup: { inline_keyboard: m.buttons } } : {}) });
+        ids[String(res.message_id)] = m.q ?? -1;
+        kvSet(this.db, `tgreq:${res.message_id}`, `${r.id}:${m.q ?? -1}`);
+      }
+      this.db.prepare("UPDATE remote_requests SET tg_message_ids=? WHERE id=?").run(JSON.stringify(ids), r.id);
+    }
+  }
+
+  private where(r: RemoteRequest, client?: string | null): string {
+    const proj = r.project_path ? basename(r.project_path) : "?";
+    return r.task_id ? `queue task #${r.task_id} · ${proj}` : `your ${client && /vscode/i.test(client) ? "VS Code/Cursor" : client ?? "Claude"} session · ${proj}`;
+  }
+
+  renderRequest(r: RemoteRequest): { text: string; buttons?: Btn[][]; q?: number }[] {
+    const p = JSON.parse(r.payload) as Record<string, unknown>;
+    const mins = Math.max(1, Math.round((r.expires_at - Date.now()) / 60_000));
+    if (r.kind === "permission") {
+      return [{ text: `🔐 Permission request — ${this.where(r, p.client as string)}\n\n${describeToolCall(String(p.tool_name), (p.tool_input ?? {}) as Record<string, unknown>)}\n\nAllow applies to this one call only. Reply with text to deny and tell Claude what to do instead. Expires in ${mins} min.`,
+        buttons: [[{ text: "✅ Allow once", callback_data: `perm:${r.id}:allow` }, { text: "❌ Deny", callback_data: `perm:${r.id}:deny` }]] }];
+    }
+    if (r.kind === "question") {
+      const qs = (p.questions ?? []) as { question?: string; header?: string; options?: { label?: string; description?: string }[] }[];
+      return qs.map((q, qi) => ({
+        q: qi,
+        text: `❓ Claude asks (${this.where(r, p.client as string)})${qs.length > 1 ? ` ${qi + 1}/${qs.length}` : ""}\n\n${q.header ? q.header + ": " : ""}${q.question ?? ""}\n${(q.options ?? []).map((o, oi) => `${oi + 1}. ${o.label ?? ""}${o.description ? ` — ${o.description}` : ""}`).join("\n")}\n\nTap an option or reply with your own answer. Expires in ${mins} min.`,
+        buttons: (q.options ?? []).map((o, oi) => [{ text: clip(String(o.label ?? `Option ${oi + 1}`), 60), callback_data: `ask:${r.id}:${qi}:${oi}` }]),
+      }));
+    }
+    return [{ text: `💬 Claude finished a turn (${this.where(r, p.client as string)}):\n\n${clip(String(p.message ?? ""), 3000)}\n\nReply to this message to continue the conversation from here. Expires in ${mins} min.`,
+      buttons: [[{ text: "Done — let it stop", callback_data: `stopdone:${r.id}` }]] }];
+  }
+
+  private replyToRequest(ref: string, text: string): string {
+    const [rid, qi] = ref.split(":").map(Number);
+    const r = getRequest(this.db, rid);
+    if (!r || r.status !== "pending") return "This request already expired or was answered.";
+    if (r.kind === "permission") return answerRequest(this.db, rid, { decision: "deny", message: text }) ? "❌ Denied; your message was passed to Claude." : "Already handled.";
+    if (r.kind === "stop") return answerRequest(this.db, rid, { reply: text }) ? "➡️ Sent. Claude continues in your session on the Mac." : "Already handled.";
+    return this.answerQuestion(rid, qi, { text });
+  }
+
+  /** Collect answers per question; the request completes when every question has one. */
+  private answerQuestion(rid: number, qi: number, a: { option?: number; text?: string }): string {
+    const r = getRequest(this.db, rid);
+    if (!r || r.kind !== "question" || r.status !== "pending") return "This question already expired or was answered.";
+    const qs = (JSON.parse(r.payload).questions ?? []) as { question?: string; options?: { label?: string }[] }[];
+    const q = qs[qi];
+    if (!q) return "Unknown question";
+    const value = a.text ?? q.options?.[a.option ?? -1]?.label;
+    if (!value) return "Unknown option";
+    const key = `reqpart:${rid}`;
+    const parts = JSON.parse(kvGet(this.db, key) ?? "{}") as Record<string, string>;
+    parts[String(q.question ?? qi)] = value;
+    kvSet(this.db, key, JSON.stringify(parts));
+    if (Object.keys(parts).length < qs.length) return `Noted "${value}". ${qs.length - Object.keys(parts).length} question(s) left.`;
+    return answerRequest(this.db, rid, { answers: parts }) ? `✅ Answered: ${Object.values(parts).join(" · ")}` : "Already handled.";
   }
 
   // ---------------------------------------------------------------- notifications
