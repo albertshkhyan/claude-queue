@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { hostname } from "node:os";
 import { writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import { type DB, tx, now, kvGet, kvSet } from "./db.js";
@@ -17,6 +18,8 @@ import { notify } from "./notify.js";
 
 export interface WorkerOptions {
   provider?: ExecutionProvider;
+  /** Run the Telegram bridge inside this worker (default: true unless exitWhenIdle). */
+  telegram?: boolean;
   /** Exit when no task is runnable (used by tests and `cq worker --once`). */
   exitWhenIdle?: boolean;
   log?: (msg: string) => void;
@@ -86,6 +89,14 @@ export class Worker {
 
   async run(): Promise<void> {
     this.register();
+    let bridge: { stop(): void } | null = null;
+    if (this.opts.telegram ?? !this.opts.exitWhenIdle) {
+      const { TelegramBridge } = await import("./telegram.js");
+      const b = new TelegramBridge(this.db, { log: this.log });
+      bridge = b;
+      void b.run();
+    }
+    const awake = keepAwake(this.cfg().keepAwake === "always");
     try {
       while (!this.stopping) {
         const cfg = this.cfg();
@@ -95,6 +106,8 @@ export class Worker {
         if (!did) await this.sleep(cfg.pollMs);
       }
     } finally {
+      bridge?.stop();
+      awake.stop();
       this.db.prepare("UPDATE workers SET status='stopped', heartbeat_at=? WHERE id=?").run(now(), this.id);
       addEvent(this.db, null, "worker", `stopped ${this.id}`);
       try { if (existsSync(paths.workerPid) && readFileSync(paths.workerPid, "utf8").trim() === String(process.pid)) unlinkSync(paths.workerPid); } catch { /* ignore */ }
@@ -137,6 +150,7 @@ export class Worker {
     if (!claim.task) {
       if (this.hadWork && listTasks(db, { statuses: ["PENDING", "WAITING_FOR_DEPENDENCY", "RUNNING", "VERIFYING"] }).length === 0) {
         this.hadWork = false;
+        addEvent(db, null, "queue_empty", null);
         notify("Claude Queue", "Queue is empty", cfg.notifications);
         this.log("queue empty");
       }
@@ -202,6 +216,7 @@ export class Worker {
       onSession: (sid) => updateFields(db, task.id, { session_id: sid }),
     });
     this.current = { task, cancel: handle.cancel };
+    const taskAwake = keepAwake(cfg.keepAwake === "tasks");
 
     // Heartbeat: renew lease, and stop the child if the user cancelled/interrupted the task.
     const hb = setInterval(() => {
@@ -213,7 +228,7 @@ export class Worker {
     }, Math.max(1000, Math.floor(leaseMs / 3)));
 
     let result: RunResult;
-    try { result = await handle.result; } finally { clearInterval(hb); this.current = null; }
+    try { result = await handle.result; } finally { clearInterval(hb); this.current = null; taskAwake.stop(); }
 
     const after = gitSnapshot(task.project_path);
     const changed = changedFiles(task.project_path, before, after);
@@ -406,4 +421,14 @@ function describeDenials(d: unknown[]): string {
     const input = (o.tool_input ?? {}) as Record<string, unknown>;
     return `${String(o.tool_name ?? "tool")}${input.command ? ` (${String(input.command).slice(0, 60)})` : input.file_path ? ` (${String(input.file_path)})` : ""}`;
   }).join(", ");
+}
+
+/** Prevent idle and (on AC power) system sleep on macOS while `on` is true. No-op elsewhere. */
+export function keepAwake(on: boolean): { stop(): void } {
+  if (!on || process.platform !== "darwin" || process.env.CQ_TEST) return { stop() {} };
+  try {
+    const child = spawn("caffeinate", ["-i", "-s", "-w", String(process.pid)], { stdio: "ignore" });
+    child.on("error", () => { /* caffeinate missing */ });
+    return { stop() { try { child.kill(); } catch { /* gone */ } } };
+  } catch { return { stop() {} }; }
 }

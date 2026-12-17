@@ -10,7 +10,7 @@ import { workerStatus } from "./worker.js";
 import { STATUSES } from "./state.js";
 import { plistPath } from "./launchd.js";
 
-export function doctor(db: DB, ctx: Ctx): Out {
+export async function doctor(db: DB, ctx: Ctx): Promise<Out> {
   const lines: string[] = [];
   let problems = 0;
   const okL = (m: string) => lines.push(`✓ ${m}`);
@@ -57,6 +57,16 @@ export function doctor(db: DB, ctx: Ctx): Out {
   if (existsSync(skill)) okL(`skill ${skill}`); else warn(`skill missing: ${skill} — run install.sh`);
 
   if (process.platform === "darwin") lines.push(existsSync(plistPath()) ? `• login item installed (${plistPath()})` : "• login item not installed (optional: cq launchd install)");
+
+  try {
+    const { loadTg } = await import("./telegram.js");
+    const tg = loadTg();
+    if (tg.enabled && tg.allowedUserId) {
+      okL(`telegram remote control enabled (user ${tg.allowedUserId}, default project ${tg.defaultProject ?? "none"})`);
+      if (cfg.keepAwake !== "always") warn("telegram is on but keepAwake is not \"always\": the Mac may sleep and stop receiving messages (cq settings keepAwake '\"always\"')");
+      if (!w.online) warn("telegram runs inside the worker, which is offline");
+    } else lines.push("• telegram remote control off (optional: cq telegram setup)");
+  } catch (e) { warn(`telegram config unreadable: ${(e as Error).message}`); }
 
   const interrupted = db.prepare("SELECT COUNT(*) n FROM tasks WHERE status='INTERRUPTED'").get() as { n: number };
   if (interrupted.n) warn(`${interrupted.n} interrupted task(s): cq recover`);

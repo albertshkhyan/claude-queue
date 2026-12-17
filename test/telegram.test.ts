@@ -1,0 +1,224 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { setup, drain } from "./helpers.js";
+import { TelegramBridge, TgApi, saveTg, loadTg, waitForPairing, type TgConfig } from "../src/telegram.js";
+import { addTask, listTasks, mustGet, viewTask, isPaused } from "../src/store.js";
+import { kvGet } from "../src/db.js";
+
+const OWNER = 4242;
+const TOKEN = "123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz";
+
+interface Sent { method: string; params: Record<string, unknown> }
+
+/** Minimal fake of the Telegram Bot API (getUpdates, sendMessage, answerCallbackQuery, getFile, file download). */
+async function fakeTelegram() {
+  const updates: Record<string, unknown>[] = [];
+  const sent: Sent[] = [];
+  let nextId = 1;
+  let msgId = 1000;
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const url = req.url ?? "";
+    if (url.startsWith(`/file/bot${TOKEN}/`)) { res.end(Buffer.from([0xff, 0xd8, 0xff, 0x00])); return; }
+    const m = url.match(/^\/bot([^/]+)\/(\w+)$/);
+    const json = (o: unknown) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(o)); };
+    if (!m || m[1] !== TOKEN) { res.statusCode = 401; return json({ ok: false, description: "Unauthorized" }); }
+    const params = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+    const method = m[2];
+    if (method === "getUpdates") {
+      const off = Number(params.offset ?? 0);
+      return json({ ok: true, result: updates.filter((u) => (u.update_id as number) >= off) });
+    }
+    sent.push({ method, params });
+    if (method === "sendMessage") return json({ ok: true, result: { message_id: ++msgId } });
+    if (method === "getFile") return json({ ok: true, result: { file_path: "photos/p.jpg", file_size: 4 } });
+    if (method === "getMe") return json({ ok: true, result: { username: "test_bot" } });
+    return json({ ok: true, result: true });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  const msg = (text: string, extra: Record<string, unknown> = {}, from = OWNER, chatType = "private") =>
+    updates.push({ update_id: nextId++, message: { message_id: nextId * 10, from: { id: from }, chat: { id: from, type: chatType }, date: 0, text, ...extra } });
+  const button = (data: string, from = OWNER) =>
+    updates.push({ update_id: nextId++, callback_query: { id: `cb${nextId}`, from: { id: from }, data, message: { message_id: 1, chat: { id: from } } } });
+  return { server, base: `http://127.0.0.1:${port}`, updates, sent, msg, button, lastText: () => String([...sent].reverse().find((s) => s.method === "sendMessage")?.params.text ?? "") };
+}
+
+function bridgeFor(e: ReturnType<typeof setup>, base: string) {
+  return new TelegramBridge(e.db, { api: new TgApi(TOKEN, base), pollTimeoutSec: 0 });
+}
+
+function pair(defaultProject: string | null, aliases: Record<string, string> = {}) {
+  const c: TgConfig = { ...loadTg(), token: TOKEN, enabled: true, allowedUserId: OWNER, defaultProject, aliases };
+  saveTg(c);
+  return c;
+}
+
+test("telegram: only the paired user in a private chat is obeyed", async () => {
+  const e = setup();
+  const p = e.project("rapid-math-game");
+  addTask(e.db, { cwd: p, prompt: "seed project" });
+  const tg = await fakeTelegram();
+  try {
+    const cfg = pair("rapid-math-game");
+    const b = bridgeFor(e, tg.base);
+    tg.msg("Improve the keyboard", {}, 999);                  // stranger
+    tg.msg("Improve the keyboard", {}, OWNER, "group");       // owner, but in a group
+    tg.button("skip:1", 999);                                 // stranger pressing a button
+    await b.pollOnce(cfg);
+    assert.equal(listTasks(e.db).length, 1, "nothing queued");
+    assert.equal(mustGet(e.db, 1).status, "PENDING", "stranger's button did nothing");
+    assert.equal(tg.sent.filter((s) => s.method === "sendMessage").length, 0);
+  } finally { tg.server.close(); }
+});
+
+test("telegram: plain text and /add queue into the default project; /in picks a known project; paths and Mac-only commands are refused", async () => {
+  const e = setup();
+  const p = e.project("rapid-math-game");
+  const p2 = e.project("landing-site");
+  addTask(e.db, { cwd: p, prompt: "seed" });
+  addTask(e.db, { cwd: p2, prompt: "seed2" });
+  const tg = await fakeTelegram();
+  try {
+    const cfg = pair("rapid-math-game");
+    const b = bridgeFor(e, tg.base);
+    tg.msg("Improve the math keyboard animations");
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /Queued #3 in rapid-math-game/);
+    tg.msg("/add --after 3 --priority high Run the UI tests");
+    await b.pollOnce(cfg);
+    const t4 = viewTask(e.db, mustGet(e.db, 4));
+    assert.deepEqual(t4.depends_on, [3]);
+    assert.equal(t4.priority, 1);
+    tg.msg("/in landing-site Fix hero spacing");
+    await b.pollOnce(cfg);
+    assert.equal(mustGet(e.db, 5).project_path, mustGet(e.db, 2).project_path);
+    tg.msg("/in /etc rm everything");
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /Unknown project/);
+    tg.msg("/add --project /etc --file /etc/passwd steal");
+    await b.pollOnce(cfg);
+    const t6 = mustGet(e.db, 6);
+    assert.equal(t6.project_path, mustGet(e.db, 1).project_path, "flags that take paths are not honoured; text stays literal");
+    assert.equal(viewTask(e.db, t6).attachments.length, 0);
+    assert.equal(t6.prompt, "--project /etc --file /etc/passwd steal");
+    for (const cmd of ["/settings permissionMode \"bypassPermissions\"", "/hooks uninstall", "/telegram unpair", "/worker run", "/clear --pending --yes"]) {
+      tg.msg(cmd);
+      await b.pollOnce(cfg);
+      assert.match(tg.lastText(), /Mac-only|Unknown/);
+    }
+    tg.msg("/status");
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /Claude Queue · worker/);
+    tg.msg("/pause");
+    await b.pollOnce(cfg);
+    assert.equal(isPaused(e.db), true);
+    tg.msg("/stop");
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /stop yes/);
+    // the same update is never handled twice (offset persisted)
+    const before = listTasks(e.db).length;
+    await b.pollOnce(cfg);
+    assert.equal(listTasks(e.db).length, before);
+    assert.ok(Number(kvGet(e.db, "tg_offset")) > 0);
+  } finally { tg.server.close(); }
+});
+
+test("telegram: a photo with a caption becomes a task with the attachment", async () => {
+  const e = setup();
+  const p = e.project("app");
+  addTask(e.db, { cwd: p, prompt: "seed" });
+  const tg = await fakeTelegram();
+  try {
+    const cfg = pair("app");
+    const b = bridgeFor(e, tg.base);
+    tg.msg("", { text: undefined, caption: "Implement the missing visual details from this reference", photo: [{ file_id: "small" }, { file_id: "big" }] });
+    await b.pollOnce(cfg);
+    const t = viewTask(e.db, mustGet(e.db, 2));
+    assert.equal(t.attachments.length, 1);
+    assert.equal(t.attachments[0].size, 4);
+    assert.equal(tg.sent.find((s) => s.method === "getFile")?.params.file_id, "big");
+  } finally { tg.server.close(); }
+});
+
+test("telegram: notifications with buttons; replying to a question answers it in the same session; buttons retry/skip", async () => {
+  const e = setup({ verify: false, onError: "continue" });
+  const p = e.project("app");
+  const tg = await fakeTelegram();
+  try {
+    const cfg = pair("app");
+    const b = bridgeFor(e, tg.base);
+    await b.flushNotifications(cfg); // initialise cursor (no history replay)
+    const done = addTask(e.db, { cwd: p, prompt: "easy one" });
+    const q = addTask(e.db, { cwd: p, prompt: "ask MOCK:outcome=needs_input" });
+    await drain(e.db);
+    await b.flushNotifications(cfg);
+    const msgs = tg.sent.filter((s) => s.method === "sendMessage").map((s) => s.params);
+    assert.ok(msgs.some((m) => /✅ Done #1/.test(String(m.text))));
+    const ask = msgs.find((m) => /❓ Claude asks/.test(String(m.text)))!;
+    assert.match(String(ask.text), /Which color\?/);
+    assert.equal(ask.chat_id, OWNER);
+    // find the message id the fake assigned to the question notification
+    const idx = tg.sent.findIndex((s) => s.params === ask);
+    const askMsgId = 1000 + tg.sent.slice(0, idx + 1).filter((s) => s.method === "sendMessage").length;
+    tg.msg("Blue, please", { reply_to_message: { message_id: askMsgId } });
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /answer sent/);
+    const qt = mustGet(e.db, q.id);
+    assert.equal(qt.status, "PENDING");
+    assert.match(qt.resume_prompt ?? "", /Blue, please/);
+    await drain(e.db);
+    assert.equal(e.calls().at(-1)!.resume, qt.session_id);
+
+    const f = addTask(e.db, { cwd: p, prompt: "MOCK:outcome=failed" });
+    await drain(e.db);
+    await b.flushNotifications(cfg);
+    const failMsg = tg.sent.filter((s) => s.method === "sendMessage").map((s) => s.params).find((m) => /❌ Failed #3/.test(String(m.text)))!;
+    const kb = (failMsg.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard.flat().map((x) => x.callback_data);
+    assert.ok(kb.includes(`retry:${f.id}`) && kb.includes(`skip:${f.id}`));
+    tg.button(`skip:${f.id}`);
+    await b.pollOnce(cfg);
+    assert.equal(mustGet(e.db, f.id).status, "SKIPPED");
+    assert.ok(tg.sent.some((s) => s.method === "answerCallbackQuery"));
+    void done;
+  } finally { tg.server.close(); }
+});
+
+test("telegram pairing accepts only the exact code in a private chat", async () => {
+  setup();
+  const tg = await fakeTelegram();
+  try {
+    tg.msg("/pair 123456", {}, OWNER); // sent before setup started: stale, must be ignored
+    const pending = waitForPairing(new TgApi(TOKEN, tg.base), "123456", 3000, () => {});
+    await new Promise((r) => setTimeout(r, 100));
+    tg.msg("/pair 000000", {}, 777);
+    tg.msg("/pair 123456", {}, 555, "group");
+    tg.msg("/pair 123456", {}, OWNER);
+    const who = await pending;
+    assert.equal(who?.userId, OWNER);
+  } finally { tg.server.close(); }
+});
+
+test("telegram e2e: the worker's built-in bot queues a phone message, runs it and reports back", async () => {
+  const e = setup({ verify: false });
+  const p = e.project("app");
+  addTask(e.db, { cwd: p, prompt: "seed" });
+  const tg = await fakeTelegram();
+  process.env.CQ_TELEGRAM_API = tg.base;
+  const { Worker } = await import("../src/worker.js");
+  const { ClaudeCliProvider } = await import("../src/provider.js");
+  const { MOCK } = await import("./helpers.js");
+  const w = new Worker(e.db, { provider: new ClaudeCliProvider(MOCK), telegram: true, log: () => {} });
+  try {
+    pair("app");
+    const run = w.run();
+    tg.msg("Write the changelog");
+    for (let i = 0; i < 150 && !tg.sent.some((s) => /✅ Done #2/.test(String(s.params.text ?? ""))); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(tg.sent.some((s) => /Queued #2 in app/.test(String(s.params.text ?? ""))), "acknowledged");
+    assert.ok(tg.sent.some((s) => /✅ Done #2/.test(String(s.params.text ?? ""))), "completion reported");
+    w.requestStop();
+    await run;
+  } finally { delete process.env.CQ_TELEGRAM_API; tg.server.close(); }
+});

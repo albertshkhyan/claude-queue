@@ -52,6 +52,7 @@ File edits are allowed by the default `permissionMode: "acceptEdits"`. `bypassPe
 | Terminal (any, e.g. a second one while Claude works) | `cq "prompt"`, `cq add …`, `cq list`, `cq status`, `cq pause`, `cq resume` |
 | Claude Code CLI, VS Code or Cursor chat | `/queue prompt`, `/queue list` and so on. The UserPromptSubmit hook handles these without using model tokens. If the hooks aren't installed, the `/queue` skill handles them. |
 | Browser | `cq dashboard` opens `http://127.0.0.1:7377/#token=…` |
+| Phone (away from the Mac) | Telegram bot: send a message to queue it, reply to questions, tap Retry/Accept/Skip. Setup: `cq telegram setup` (see [docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 
 ### Commands
 
@@ -65,6 +66,7 @@ cq priority ID [level] · move ID POS · edit ID <prompt>|--prompt-file F · dep
 cq auto on|off · verify on|off · on-error pause|continue · settings [KEY [JSON]]
 cq clear [--pending --yes] · recover · backup · doctor · dashboard
 cq worker run|start|stop|status · hooks install|uninstall|status · launchd install|uninstall|status
+cq telegram setup|status|test|enable|disable|unpair|default NAME|alias NAME PATH|notify KIND on|off
 ```
 
 `/queue <same arguments>` works the same way inside Claude Code.
@@ -93,6 +95,7 @@ Failures: network, server or crash errors **with no file changes** are retried a
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md): every setting
 - [docs/WORKFLOWS.md](docs/WORKFLOWS.md): example workflows
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): problems, recovery, backups
+- [docs/TELEGRAM.md](docs/TELEGRAM.md): remote control from your phone
 
 ## Uninstall
 
@@ -103,4 +106,4 @@ Failures: network, server or crash errors **with no file changes** are retried a
 
 ## Tests
 
-`npm test` runs 30 tests against a mock `claude` binary (`test/fixtures/mock-claude.mjs`), so they use no Claude usage. They cover FIFO and priority order, dependencies and cycles, pause and resume, locking, duplicate prevention, recovery, approvals, persistence, attachments, project isolation, hook recursion, 16 parallel submissions, cancellation, hostile prompt text, settings merging and dashboard security.
+`npm test` runs 36 tests against a mock `claude` binary (`test/fixtures/mock-claude.mjs`), so they use no Claude usage. They cover FIFO and priority order, dependencies and cycles, pause and resume, locking, duplicate prevention, recovery, approvals, persistence, attachments, project isolation, hook recursion, 16 parallel submissions, cancellation, hostile prompt text, settings merging, dashboard security, and the Telegram bot against a fake Bot API.

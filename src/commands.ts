@@ -27,7 +27,7 @@ export const COMMANDS = [
   "add", "list", "ls", "status", "start", "next", "pause", "resume", "stop", "remove", "rm", "cancel", "retry", "skip",
   "priority", "move", "edit", "deps", "history", "clear", "logs", "show", "projects", "sessions", "dashboard", "settings",
   "doctor", "help", "auto", "verify", "on-error", "approve", "answer", "accept", "hold", "release", "worker", "recover",
-  "hooks", "launchd", "backup",
+  "hooks", "launchd", "backup", "telegram",
 ];
 
 const ICON: Record<Status, string> = {
@@ -307,6 +307,10 @@ async function dispatch(cmd: string, r: Reader, ctx: Ctx): Promise<Out> {
     case "doctor": { const { doctor } = await import("./doctor.js"); return doctor(db, ctx); }
     case "hooks": { const m = await import("./hooks-install.js"); return m.hooksCmd(r.next() ?? "status"); }
     case "launchd": { const m = await import("./launchd.js"); return m.launchdCmd(r.next() ?? "status"); }
+    case "telegram": {
+      if (ctx.source !== "cli") return bad("error: Telegram settings can only be changed from a terminal on the Mac");
+      const m = await import("./telegram-cli.js"); return m.telegramCmd(r, workerStatus(db).online);
+    }
     case "help": default: return help();
   }
 }
@@ -420,6 +424,7 @@ export function help(): Out {
   cq auto on|off | verify on|off | on-error pause|continue | settings [KEY [JSON]]
   cq clear [--pending --yes] | cq recover | cq backup | cq doctor | cq dashboard
   cq worker run|start|stop|status | cq hooks install|uninstall|status | cq launchd install|uninstall|status
+  cq telegram setup|status|test|enable|disable|default NAME|alias NAME PATH   remote control from your phone
 
 In Claude Code: /queue <prompt>, /queue list, /queue add --after 12 <prompt>, … (same commands).`);
 }

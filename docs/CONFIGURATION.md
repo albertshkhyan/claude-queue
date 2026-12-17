@@ -21,6 +21,7 @@ The config file is `~/.claude-queue/config.json` (0600). Change it with `cq sett
 | `stripApiKey` | `true` | Remove `ANTHROPIC_API_KEY` from the worker's child environment. |
 | `notifications` | `true` | macOS notifications. |
 | `dashboardPort` | `7377` | The dashboard listens on 127.0.0.1 only. |
+| `keepAwake` | `"tasks"` | macOS `caffeinate -i -s`: `"tasks"` while a task runs, `"always"` while the worker runs (needed for Telegram), `"off"`. |
 | `interceptQueueCommand` | `true` | Handle `/queue …` in the UserPromptSubmit hook. |
 | `allowNestedEnqueue` | `false` | Let a queued task add tasks to the queue. |
 | `projects` | `{}` | Per-project overrides keyed by absolute path (see below). |
@@ -54,6 +55,7 @@ The config file is `~/.claude-queue/config.json` (0600). Change it with `cq sett
   attachments/<task-id>/          stored copies of attached files
   backups/                        settings.json backups, cq backup snapshots
   dashboard.token                 dashboard bearer token (0600)
+  telegram.json                   bot token, paired user, default project, aliases (0600)
 ~/.claude/skills/queue/SKILL.md   /queue skill
 ~/.claude/settings.json           hook entries tagged "# claude-queue-hook"
 ~/.local/bin/cq                   symlink to ~/Developer/claude-queue/bin/cq
