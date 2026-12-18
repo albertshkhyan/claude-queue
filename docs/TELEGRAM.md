@@ -95,6 +95,10 @@ cq telegram notify completed|failed|attention|started|queueEmpty on|off
 
 `cq telegram unpair` deletes the token and the paired user. If the token may have leaked, also revoke it in @BotFather (`/revoke`).
 
+## Formatting
+
+Messages use Telegram's HTML formatting. Claude's Markdown (headings, **bold**, `code`, code blocks, lists, quotes, links) is converted and shown formatted, and commands appear in code blocks. Text is always escaped. If Telegram ever rejects a message's formatting, it is resent as plain text, so nothing is lost.
+
 ## Privacy
 
 Prompts, summaries and error messages travel through Telegram's servers. Bot chats are not end-to-end encrypted. Don't send secrets in task text. Code and files stay on your Mac. Only the text of notifications and attachments you send are transmitted.

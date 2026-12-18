@@ -21,7 +21,8 @@ import {
   transition, setPaused, QueueError,
 } from "./store.js";
 import { storeAttachments } from "./attachments.js";
-import { pendingRequests, answerRequest, getRequest, closedUnnoted, isAway, setAway, describeToolCall, type RemoteRequest } from "./remote.js";
+import { esc, b as B, i as I, pre, quote, mdToHtml, htmlToPlain } from "./tgformat.js";
+import { pendingRequests, answerRequest, getRequest, closedUnnoted, isAway, setAway, describeToolCall, bashRisk, type RemoteRequest } from "./remote.js";
 
 export interface TgConfig {
   token: string;
@@ -277,12 +278,10 @@ export class TelegramBridge {
     if (out) await this.send(api, m.chat.id, out.text, out.buttons, out.taskId);
   }
 
-  async send(api: TgApi, chatId: number, text: string, buttons?: Btn[][], taskId?: number) {
-    const r = await api.call<{ message_id: number }>("sendMessage", {
-      chat_id: chatId, text: clip(text), disable_web_page_preview: true,
-      ...(buttons?.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
-    });
-    if (taskId) kvSet(this.db, `tgmsg:${r.message_id}`, String(taskId));
+  async send(api: TgApi, chatId: number, text: string, buttons?: Btn[][], taskId?: number, html = false): Promise<number> {
+    const r = await sendFormatted(api, chatId, text, buttons, html);
+    if (taskId) kvSet(this.db, `tgmsg:${r}`, String(taskId));
+    return r;
   }
 
   // ---------------------------------------------------------------- messages
@@ -525,8 +524,8 @@ export class TelegramBridge {
     for (const r of closedUnnoted(this.db)) {
       if (!r.tg_message_ids && r.status === "cancelled") continue; // never shown, nothing to retract
       await this.send(api, cfg.allowedUserId!, r.status === "cancelled"
-        ? `☑️ ${KIND_NAME[r.kind]} (${this.where(r)}) was answered on the Mac.`
-        : `⌛ ${KIND_NAME[r.kind]} (${this.where(r)}) expired without an answer — ${r.task_id ? `queue task #${r.task_id} stops and waits for you` : "it is still waiting on the Mac"}.`);
+        ? `☑️ ${esc(KIND_NAME[r.kind])} <i>(${esc(this.where(r))})</i> was answered on the Mac.`
+        : `⌛ ${esc(KIND_NAME[r.kind])} <i>(${esc(this.where(r))})</i> expired without an answer — ${r.task_id ? `queue task #${r.task_id} stops and waits for you` : "it is still waiting on the Mac"}.`, undefined, undefined, true);
     }
     for (const r of pendingRequests(this.db)) {
       const ids = JSON.parse(r.tg_message_ids ?? "{}") as Record<string, number>;
@@ -542,9 +541,9 @@ export class TelegramBridge {
         if (r.tg_message_ids) continue;
         msg = this.renderRequest(r)[0];
       }
-      const res = await api.call<{ message_id: number }>("sendMessage", { chat_id: cfg.allowedUserId, text: clip(msg.text), disable_web_page_preview: true, ...(msg.buttons ? { reply_markup: { inline_keyboard: msg.buttons } } : {}) });
-      ids[String(res.message_id)] = msg.q ?? -1;
-      kvSet(this.db, `tgreq:${res.message_id}`, `${r.id}:${msg.q ?? -1}`);
+      const mid = await sendFormatted(api, cfg.allowedUserId!, msg.text, msg.buttons, true);
+      ids[String(mid)] = msg.q ?? -1;
+      kvSet(this.db, `tgreq:${mid}`, `${r.id}:${msg.q ?? -1}`);
       this.db.prepare("UPDATE remote_requests SET tg_message_ids=? WHERE id=?").run(JSON.stringify(ids), r.id);
     }
   }
@@ -565,7 +564,11 @@ export class TelegramBridge {
 
   private context(p: Record<string, unknown>): string {
     const c = typeof p.context === "string" ? p.context.trim() : "";
-    return c ? `What Claude was doing:\n“${clip(c.replace(/\s+/g, " "), 450)}”\n\n` : "";
+    return c ? `${B("What Claude was doing")}\n${quote(mdToHtml(c, 700), true)}\n\n` : "";
+  }
+
+  private header(icon: string, title: string, r: RemoteRequest, extra = ""): string {
+    return `${icon} ${B(title)}\n<i>${esc(this.where(r))}${esc(extra)}</i>`;
   }
 
   renderQuestion(r: RemoteRequest, qi: number): { text: string; buttons?: Btn[][]; q?: number } {
@@ -573,14 +576,13 @@ export class TelegramBridge {
     const qs = (p.questions ?? []) as { question?: string; header?: string; multiSelect?: boolean; options?: { label?: string; description?: string }[] }[];
     const q = qs[qi];
     const nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"];
-    const opts = (q.options ?? []).map((o, oi) => `${nums[oi] ?? `${oi + 1}.`} ${o.label ?? ""}${o.description ? `\n      ${clip(o.description, 300)}` : ""}`).join("\n\n");
-    const head = `❓ Claude needs your decision\n${this.where(r)}${qs.length > 1 ? ` · question ${qi + 1} of ${qs.length}` : ""}`;
+    const opts = (q.options ?? []).map((o, oi) => `${nums[oi] ?? `${oi + 1}.`} ${B(o.label ?? "")}${o.description ? `\n${I(clip(o.description, 300))}` : ""}`).join("\n\n");
     const how = q.multiSelect
-      ? "Tap one option, or reply with several numbers (e.g. 1,3) or your own answer."
-      : "Tap an option, or reply to this message with your own answer.";
+      ? "Tap one option, or <b>reply</b> with several numbers (e.g. <code>1,3</code>) or your own answer."
+      : "Tap an option, or <b>reply</b> to this message with a number or your own answer.";
     return {
       q: qi,
-      text: `${head}\n\n${qi === 0 ? this.context(p) : ""}${q.header ? `【${q.header}】 ` : ""}${q.question ?? ""}\n\n${opts}\n\n${how}\n${this.waitNote(r)}`,
+      text: `${this.header("❓", "Claude needs your decision", r, qs.length > 1 ? ` · question ${qi + 1} of ${qs.length}` : "")}\n\n${qi === 0 ? this.context(p) : ""}${q.header ? `${B(q.header)}\n` : ""}${mdToHtml(q.question ?? "", 1200)}\n\n${opts}\n\n${how}\n${esc(this.waitNote(r))}`,
       buttons: (q.options ?? []).map((o, oi) => [{ text: clip(`${nums[oi] ?? oi + 1} ${o.label ?? `Option ${oi + 1}`}`, 40), callback_data: `ask:${r.id}:${qi}:${oi}` }]),
     };
   }
@@ -588,14 +590,24 @@ export class TelegramBridge {
   renderRequest(r: RemoteRequest): { text: string; buttons?: Btn[][]; q?: number }[] {
     const p = JSON.parse(r.payload) as Record<string, unknown>;
     if (r.kind === "permission") {
-      return [{ text: `🔐 Claude asks for permission\n${this.where(r)}\n\n${this.context(p)}${describeToolCall(String(p.tool_name), (p.tool_input ?? {}) as Record<string, unknown>)}\n\n✅ Allow once = only this call, nothing permanent.\n❌ Deny, or reply with text to deny and tell Claude what to do instead.\n${this.waitNote(r)}`,
+      const tool = String(p.tool_name);
+      const input = (p.tool_input ?? {}) as Record<string, unknown>;
+      let body: string;
+      if (tool === "Bash") {
+        const cmd = String(input.command ?? "").slice(0, 1500);
+        body = `${input.description ? `${B("Wants to:")} ${esc(String(input.description).slice(0, 200))}\n` : ""}${pre(cmd, "bash")}\n${esc(bashRisk(cmd))}`;
+      } else {
+        const [first, ...rest] = describeToolCall(tool, input).split("\n");
+        body = `${B(first)}\n${pre(rest.join("\n"))}`;
+      }
+      return [{ text: `${this.header("🔐", "Claude asks for permission", r)}\n\n${this.context(p)}${body}\n\n✅ <b>Allow once</b> = only this call, nothing permanent.\n❌ <b>Deny</b>, or <b>reply</b> with text to deny and tell Claude what to do instead.\n${esc(this.waitNote(r))}`,
         buttons: [[{ text: "✅ Allow once", callback_data: `perm:${r.id}:allow` }, { text: "❌ Deny", callback_data: `perm:${r.id}:deny` }]] }];
     }
     if (r.kind === "question") {
       const qs = (p.questions ?? []) as unknown[];
       return qs.map((_, qi) => this.renderQuestion(r, qi));
     }
-    return [{ text: `💬 Claude finished and is waiting\n${this.where(r)}\n\n${clip(String(p.message ?? ""), 3000)}\n\nReply to this message to continue the conversation, or tap Done.\n${this.waitNote(r)}`,
+    return [{ text: `${this.header("💬", "Claude finished and is waiting", r)}\n\n${mdToHtml(String(p.message ?? ""), 2800)}\n\n<b>Reply</b> to this message to continue the conversation, or tap Done.\n${esc(this.waitNote(r))}`,
       buttons: [[{ text: "Done — let it stop", callback_data: `stopdone:${r.id}` }]] }];
   }
 
@@ -643,45 +655,62 @@ export class TelegramBridge {
     const rows = this.db.prepare("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT 50").all(Number(cursorRaw)) as { id: number; task_id: number | null; kind: string; to_status: string | null; message: string | null }[];
     for (const ev of rows) {
       const n = this.describe(cfg, ev);
-      if (n) await this.send(api, cfg.allowedUserId!, n.text, n.buttons, ev.task_id ?? undefined);
+      if (n) await this.send(api, cfg.allowedUserId!, n.text, n.buttons, ev.task_id ?? undefined, true);
       kvSet(this.db, "tg_event_cursor", String(ev.id));
     }
   }
 
   describe(cfg: TgConfig, ev: { task_id: number | null; kind: string; to_status: string | null; message: string | null }): { text: string; buttons?: Btn[][] } | null {
-    if (ev.kind === "queue_empty") return cfg.notify.queueEmpty ? { text: "📭 Queue is empty." } : null;
-    if (ev.kind === "paused" && ev.message && ev.message !== "paused by user" && cfg.notify.failed) return { text: `⏸ Queue paused: ${ev.message}`, buttons: [[{ text: "Resume", callback_data: "resume:0" }, { text: "Status", callback_data: "status:0" }]] };
+    if (ev.kind === "queue_empty") return cfg.notify.queueEmpty ? { text: "📭 <b>Queue is empty.</b>" } : null;
+    if (ev.kind === "paused" && ev.message && ev.message !== "paused by user" && cfg.notify.failed) return { text: `⏸ <b>Queue paused</b>\n${esc(ev.message)}`, buttons: [[{ text: "Resume", callback_data: "resume:0" }, { text: "Status", callback_data: "status:0" }]] };
     if (ev.kind !== "transition" || !ev.task_id || !ev.to_status) return null;
     const t = getTask(this.db, ev.task_id);
     if (!t) return null;
-    const head = `#${t.id} [${basename(t.project_path)}] ${t.title}`;
+    const head = (icon: string, word: string) => `${icon} <b>${esc(word)} #${t.id}</b> · <i>${esc(basename(t.project_path))}</i>\n${B(t.title)}`;
     const showBtn = { text: "Details", callback_data: `show:${t.id}` };
     switch (ev.to_status) {
       case "RUNNING":
-        return cfg.notify.started ? { text: `▶️ Started ${head}` } : null;
+        return cfg.notify.started ? { text: head("▶️", "Started") } : null;
       case "COMPLETED": {
         if (!cfg.notify.completed) return null;
         const ver = t.verification_json ? JSON.parse(t.verification_json) as { checks: { name: string; status: string }[] } : null;
-        const changed = t.changed_files_json ? (JSON.parse(t.changed_files_json) as string[]).length : 0;
-        const checks = ver?.checks.length ? ver.checks.map((c) => `${c.name} ${c.status}`).join(", ") : "no automated checks";
-        return { text: `✅ Done ${head}\n${t.summary ? clip(t.summary, 600) + "\n" : ""}${changed} file(s) changed · ${checks}`, buttons: [[showBtn]] };
+        const changed = t.changed_files_json ? (JSON.parse(t.changed_files_json) as string[]) : [];
+        const checks = ver?.checks.length ? ver.checks.map((c) => `${c.status === "pass" ? "✓" : "✗"} ${esc(c.name)}`).join("  ") : "no automated checks";
+        const files = changed.length ? `\n📄 ${changed.length} file(s): ${changed.slice(0, 6).map((f) => `<code>${esc(f)}</code>`).join(", ")}${changed.length > 6 ? " …" : ""}` : "\n📄 no files changed";
+        return { text: `${head("✅", "Done")}\n\n${t.summary ? mdToHtml(t.summary, 900) + "\n" : ""}${files}\n🧪 ${checks}`, buttons: [[showBtn]] };
       }
       case "FAILED":
-        return cfg.notify.failed ? { text: `❌ Failed ${head}\n${clip(t.error ?? "", 700)}`, buttons: [[{ text: "Retry", callback_data: `retry:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }, showBtn], [{ text: "Accept anyway", callback_data: `accept:${t.id}` }, { text: "Log", callback_data: `log:${t.id}` }]] } : null;
+        return cfg.notify.failed ? { text: `${head("❌", "Failed")}\n\n${pre(clip(t.error ?? "", 900))}`, buttons: [[{ text: "Retry", callback_data: `retry:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }, showBtn], [{ text: "Accept anyway", callback_data: `accept:${t.id}` }, { text: "Log", callback_data: `log:${t.id}` }]] } : null;
       case "INTERRUPTED":
-        return cfg.notify.failed ? { text: `⚠️ Interrupted ${head}\n${t.error ?? ""}\nRetry continues the same session after it checks what was already done.`, buttons: [[{ text: "Retry", callback_data: `retry:${t.id}` }, { text: "Accept", callback_data: `accept:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }]] } : null;
+        return cfg.notify.failed ? { text: `${head("⚠️", "Interrupted")}\n${esc(t.error ?? "")}\n\n<i>Retry continues the same session after it checks what was already done.</i>`, buttons: [[{ text: "Retry", callback_data: `retry:${t.id}` }, { text: "Accept", callback_data: `accept:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }]] } : null;
       case "BLOCKED":
-        return cfg.notify.attention ? { text: `⛔ Blocked ${head}\n${t.blocked_reason ?? ""}`, buttons: t.error_kind === "usage_limit" ? [[showBtn]] : [[{ text: "Retry", callback_data: `retry:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }, showBtn]] } : null;
+        return cfg.notify.attention ? { text: `${head("⛔", "Blocked")}\n${esc(t.blocked_reason ?? "")}`, buttons: t.error_kind === "usage_limit" ? [[showBtn]] : [[{ text: "Retry", callback_data: `retry:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }, showBtn]] } : null;
       case "WAITING_FOR_APPROVAL": {
         if (!cfg.notify.attention) return null;
-        if (t.wait_kind === "manual") return { text: `🟡 Ready to run (manual review) ${head}`, buttons: [[{ text: "Approve & run", callback_data: `approve:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }, showBtn]] };
-        if (t.wait_kind === "question") return { text: `❓ Claude asks about ${head}:\n${t.blocked_reason ?? ""}\n\nReply to this message with your answer.`, buttons: [[{ text: "Use your judgement", callback_data: `approve:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }]] };
-        if (t.wait_kind === "permission") return { text: `🔐 Permission needed ${head}:\n${t.blocked_reason ?? ""}\n\nPermissions can only be granted on the Mac (allowedTools / settings.json). After that, tap Continue.`, buttons: [[{ text: "Continue", callback_data: `approve:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }]] };
-        return { text: `👀 Review needed ${head}\n${t.blocked_reason ?? ""}`, buttons: [[{ text: "Accept", callback_data: `accept:${t.id}` }, { text: "Retry", callback_data: `retry:${t.id}` }, showBtn]] };
+        if (t.wait_kind === "manual") return { text: `${head("🟡", "Ready to run (manual review)")}`, buttons: [[{ text: "Approve & run", callback_data: `approve:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }, showBtn]] };
+        if (t.wait_kind === "question") return { text: `${head("❓", "Claude asks")}\n\n${mdToHtml(t.blocked_reason ?? "", 1500)}\n\n<b>Reply</b> to this message with your answer.`, buttons: [[{ text: "Use your judgement", callback_data: `approve:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }]] };
+        if (t.wait_kind === "permission") return { text: `${head("🔐", "Permission needed")}\n${esc(t.blocked_reason ?? "")}\n\n<i>Grant it on the Mac (allowedTools / settings.json), then tap Continue.</i>`, buttons: [[{ text: "Continue", callback_data: `approve:${t.id}` }, { text: "Skip", callback_data: `skip:${t.id}` }]] };
+        return { text: `${head("👀", "Review needed")}\n${mdToHtml(t.blocked_reason ?? "", 1500)}`, buttons: [[{ text: "Accept", callback_data: `accept:${t.id}` }, { text: "Retry", callback_data: `retry:${t.id}` }, showBtn]] };
       }
       default: return null;
     }
   }
+}
+
+/** Send with parse_mode HTML; if Telegram rejects the formatting (or it is too long), resend as plain text. */
+export async function sendFormatted(api: TgApi, chatId: number, text: string, buttons: Btn[][] | undefined, html: boolean): Promise<number> {
+  const markup = buttons?.length ? { reply_markup: { inline_keyboard: buttons } } : {};
+  if (html && text.length <= 4000) {
+    try {
+      const r = await api.call<{ message_id: number }>("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true, ...markup });
+      return r.message_id;
+    } catch (e) {
+      if ((e as { status?: number }).status !== 400) throw e; // network/auth errors propagate; formatting errors fall back
+    }
+  }
+  const plain = html ? htmlToPlain(text) : text;
+  const r = await api.call<{ message_id: number }>("sendMessage", { chat_id: chatId, text: clip(plain), disable_web_page_preview: true, ...markup });
+  return r.message_id;
 }
 
 // ------------------------------------------------------------------ pairing (run on the Mac)

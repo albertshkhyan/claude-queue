@@ -170,7 +170,7 @@ The full design, the research behind it and the support matrix are in [docs/ARCH
 
 ## Status
 
-Built and tested against a mock Claude CLI and a mock Telegram Bot API: 47 automated tests covering ordering, dependencies, locking, crash recovery, approvals, attachments, hooks, the dashboard's security and remote approvals. A few integrations depend on real Claude Code builds and real devices, and they're listed honestly as *implemented but not yet verified* in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#support-matrix). Feedback and bug reports are very welcome.
+Built and tested against a mock Claude CLI and a mock Telegram Bot API: 49 automated tests covering ordering, dependencies, locking, crash recovery, approvals, attachments, hooks, the dashboard's security and remote approvals. A few integrations depend on real Claude Code builds and real devices, and they're listed honestly as *implemented but not yet verified* in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#support-matrix). Feedback and bug reports are very welcome.
 
 ## Roadmap
 
@@ -187,7 +187,7 @@ Built and tested against a mock Claude CLI and a mock Telegram Bot API: 47 autom
 ## Contributing
 
 ```bash
-npm ci && npm test        # 47 tests, no Claude usage (mock CLI + mock Telegram)
+npm ci && npm test        # 49 tests, no Claude usage (mock CLI + mock Telegram)
 ```
 
 Issues and PRs are welcome. Please keep the core rule: **never bypass or auto-approve permissions.**

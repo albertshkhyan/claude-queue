@@ -11,6 +11,8 @@ const OWNER = 4242;
 const TOKEN = "123456:TEST_TOKEN_abcdefghijklmnopqrstuvwxyz";
 
 interface Sent { method: string; params: Record<string, unknown> }
+/** Telegram messages are HTML; compare against what the user actually reads. */
+const plain = (t: unknown) => String(t ?? "").replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 
 /** Minimal fake of the Telegram Bot API (getUpdates, sendMessage, answerCallbackQuery, getFile, file download). */
 async function fakeTelegram() {
@@ -44,7 +46,7 @@ async function fakeTelegram() {
     updates.push({ update_id: nextId++, message: { message_id: nextId * 10, from: { id: from }, chat: { id: from, type: chatType }, date: 0, text, ...extra } });
   const button = (data: string, from = OWNER) =>
     updates.push({ update_id: nextId++, callback_query: { id: `cb${nextId}`, from: { id: from }, data, message: { message_id: 1, chat: { id: from } } } });
-  return { server, base: `http://127.0.0.1:${port}`, updates, sent, msg, button, lastText: () => String([...sent].reverse().find((s) => s.method === "sendMessage")?.params.text ?? "") };
+  return { server, base: `http://127.0.0.1:${port}`, updates, sent, msg, button, lastText: () => plain([...sent].reverse().find((s) => s.method === "sendMessage")?.params.text ?? "") };
 }
 
 function bridgeFor(e: ReturnType<typeof setup>, base: string) {
@@ -157,9 +159,9 @@ test("telegram: notifications with buttons; replying to a question answers it in
     await drain(e.db);
     await b.flushNotifications(cfg);
     const msgs = tg.sent.filter((s) => s.method === "sendMessage").map((s) => s.params);
-    assert.ok(msgs.some((m) => /✅ Done #1/.test(String(m.text))));
-    const ask = msgs.find((m) => /❓ Claude asks/.test(String(m.text)))!;
-    assert.match(String(ask.text), /Which color\?/);
+    assert.ok(msgs.some((m) => /✅ Done #1/.test(plain(m.text))));
+    const ask = msgs.find((m) => /❓ Claude asks/.test(plain(m.text)))!;
+    assert.match(plain(ask.text), /Which color\?/);
     assert.equal(ask.chat_id, OWNER);
     // find the message id the fake assigned to the question notification
     const idx = tg.sent.findIndex((s) => s.params === ask);
@@ -176,7 +178,7 @@ test("telegram: notifications with buttons; replying to a question answers it in
     const f = addTask(e.db, { cwd: p, prompt: "MOCK:outcome=failed" });
     await drain(e.db);
     await b.flushNotifications(cfg);
-    const failMsg = tg.sent.filter((s) => s.method === "sendMessage").map((s) => s.params).find((m) => /❌ Failed #3/.test(String(m.text)))!;
+    const failMsg = tg.sent.filter((s) => s.method === "sendMessage").map((s) => s.params).find((m) => /❌ Failed #3/.test(plain(m.text)))!;
     const kb = (failMsg.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard.flat().map((x) => x.callback_data);
     assert.ok(kb.includes(`retry:${f.id}`) && kb.includes(`skip:${f.id}`));
     tg.button(`skip:${f.id}`);
@@ -216,9 +218,9 @@ test("telegram e2e: the worker's built-in bot queues a phone message, runs it an
     pair("app");
     const run = w.run();
     tg.msg("Write the changelog");
-    for (let i = 0; i < 150 && !tg.sent.some((s) => /✅ Done #2/.test(String(s.params.text ?? ""))); i++) await new Promise((r) => setTimeout(r, 100));
-    assert.ok(tg.sent.some((s) => /Queued #2 in app/.test(String(s.params.text ?? ""))), "acknowledged");
-    assert.ok(tg.sent.some((s) => /✅ Done #2/.test(String(s.params.text ?? ""))), "completion reported");
+    for (let i = 0; i < 150 && !tg.sent.some((s) => /✅ Done #2/.test(plain(s.params.text ?? ""))); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(tg.sent.some((s) => /Queued #2 in app/.test(plain(s.params.text ?? ""))), "acknowledged");
+    assert.ok(tg.sent.some((s) => /✅ Done #2/.test(plain(s.params.text ?? ""))), "completion reported");
     w.requestStop();
     await run;
   } finally { delete process.env.CQ_TELEGRAM_API; tg.server.close(); }
@@ -252,7 +254,7 @@ async function remoteSetup() {
   const waitFor = async (re: RegExp) => {
     for (let i = 0; i < 100; i++) {
       await b.flushRequests(cfg);
-      const m = tg.sent.find((s) => s.method === "sendMessage" && re.test(String(s.params.text)));
+      const m = tg.sent.find((s) => s.method === "sendMessage" && re.test(plain(s.params.text)));
       if (m) return m;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -267,7 +269,7 @@ test("remote: a queue task's permission request is approved from Telegram (allow
   try {
     const out = hookProc({ hook_event_name: "PermissionRequest", session_id: "q1", cwd: p, tool_name: "Bash", tool_input: { command: "npm test" } }, { CQ_TASK_ID: "1" });
     const m = await waitFor(/🔐 Claude asks for permission\napp · queue task #1/);
-    assert.match(String(m.params.text), /npm test/);
+    assert.match(plain(m.params.text), /npm test/);
     const allow = (m.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0][0].callback_data;
     tg.button(allow);
     await b.pollOnce(cfg);
@@ -309,16 +311,16 @@ test("remote: AskUserQuestion is answered from Telegram (button + typed answer)"
     writeFileSync(transcript, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "I rebuilt the keyboard animations; two choices are left before I polish them." }] } }) + "\n");
     const out = hookProc({ hook_event_name: "PreToolUse", session_id: "i2", cwd: p, transcript_path: transcript, tool_name: "AskUserQuestion", tool_input: { questions } });
     const q1 = await waitFor(/Which palette\?/);
-    assert.match(String(q1.params.text), /question 1 of 2/);
-    assert.match(String(q1.params.text), /What Claude was doing:[\s\S]*rebuilt the keyboard animations/);
-    assert.match(String(q1.params.text), /2️⃣ Orange/);
+    assert.match(plain(q1.params.text), /question 1 of 2/);
+    assert.match(plain(q1.params.text), /What Claude was doing[\s\S]*rebuilt the keyboard animations/);
+    assert.match(plain(q1.params.text), /2️⃣ Orange/);
     await b.flushRequests(cfg);
-    assert.ok(!tg.sent.some((s) => /Animation speed\?/.test(String(s.params.text))), "question 2 waits until question 1 is answered");
+    assert.ok(!tg.sent.some((s) => /Animation speed\?/.test(plain(s.params.text))), "question 2 waits until question 1 is answered");
     tg.button((q1.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[1][0].callback_data); // Orange
     await b.pollOnce(cfg);
     assert.match(tg.lastText(), /Question 1: Orange/);
     const q2 = await waitFor(/Animation speed\?/);
-    assert.match(String(q2.params.text), /question 2 of 2/);
+    assert.match(plain(q2.params.text), /question 2 of 2/);
     tg.msg("Medium, about 250ms", { reply_to_message: { message_id: msgIdOf(q2) } });
     await b.pollOnce(cfg);
     const res = JSON.parse(await out);
@@ -334,7 +336,7 @@ test("remote: away mode forwards a finished turn; replying continues the session
     setAway(e.db, true);
     const out = hookProc({ hook_event_name: "Stop", session_id: "i3", cwd: p, stop_hook_active: false, background_tasks: [], last_assistant_message: "Should I also update the tests?" });
     const m = await waitFor(/💬 Claude finished and is waiting/);
-    assert.match(String(m.params.text), /update the tests\?/);
+    assert.match(plain(m.params.text), /update the tests\?/);
     tg.msg("Yes, update them", { reply_to_message: { message_id: msgIdOf(m) } });
     await b.pollOnce(cfg);
     const res = JSON.parse(await out);
@@ -352,7 +354,7 @@ test("remote: no answer in time → queue task is denied (never auto-approved), 
     setAway(e.db, true);
     assert.equal(await hookProc({ hook_event_name: "PermissionRequest", session_id: "i9", cwd: p, tool_name: "Bash", tool_input: { command: "ls" } }, env), "");
     await b.flushRequests(cfg);
-    assert.ok(tg.sent.some((s) => /expired/.test(String(s.params.text))));
+    assert.ok(tg.sent.some((s) => /expired/.test(plain(s.params.text))));
   } finally { tg.server.close(); }
 });
 
@@ -367,8 +369,8 @@ test("remote: approving on the Mac retracts the Telegram request; parallel calls
     await hookProc({ hook_event_name: "PostToolUse", session_id: "i5", cwd: p, tool_name: "Bash", tool_input: { command: "npm run build" }, tool_response: {} });
     assert.equal(await a, "", "the Mac decided; the hook leaves no decision");
     await b.flushRequests(cfg);
-    assert.ok(tg.sent.some((s) => /answered on the Mac/.test(String(s.params.text))));
-    const web = tg.sent.find((s) => /example\.com/.test(String(s.params.text)))!;
+    assert.ok(tg.sent.some((s) => /answered on the Mac/.test(plain(s.params.text))));
+    const web = tg.sent.find((s) => /example\.com/.test(plain(s.params.text)))!;
     tg.button((web.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0][0].callback_data);
     await b.pollOnce(cfg);
     assert.equal(JSON.parse(await bReq).hookSpecificOutput.decision.behavior, "allow", "the parallel request was still answerable");
@@ -432,4 +434,35 @@ test("permission messages say what Claude wants and how risky it looks", async (
   assert.match(ro, /read-only/);
   assert.match(describeToolCall("Bash", { command: "rm -rf build" }), /delete/);
   assert.match(describeToolCall("Bash", { command: "npm install lodash" }), /change files/);
+});
+
+
+test("Claude's Markdown is shown formatted in Telegram (HTML), safely escaped", async () => {
+  const { mdToHtml, htmlToPlain } = await import("../src/tgformat.js");
+  const html = mdToHtml("## Plan\n**Bold** and `code` and *it*\n- one\n- two\n```swift\nlet a = b < c && d > e\n```\n> quoted <script>\n[link](https://example.com)");
+  assert.match(html, /<b>Plan<\/b>/);
+  assert.match(html, /<b>Bold<\/b>/);
+  assert.match(html, /<code>code<\/code>/);
+  assert.match(html, /<i>it<\/i>/);
+  assert.match(html, /• one\n• two/);
+  assert.match(html, /<pre><code class="language-swift">let a = b &lt; c &amp;&amp; d &gt; e<\/code><\/pre>/);
+  assert.match(html, /<blockquote>quoted &lt;script&gt;<\/blockquote>/);
+  assert.match(html, /<a href="https:\/\/example.com">link<\/a>/);
+  assert.ok(!/<script>/.test(html));
+  assert.match(mdToHtml("```\nunclosed fence", 9), /<pre>/, "clipping never leaves an open tag");
+  assert.equal(htmlToPlain("<b>a &lt; b</b>"), "a < b");
+});
+
+test("formatted messages fall back to plain text if Telegram rejects the HTML", async () => {
+  const { sendFormatted } = await import("../src/telegram.js");
+  const sent: Record<string, unknown>[] = [];
+  const api = { call: async (_m: string, p: Record<string, unknown>) => {
+    sent.push(p);
+    if (p.parse_mode) { const e = new Error("Bad Request: can't parse entities") as Error & { status: number }; e.status = 400; throw e; }
+    return { message_id: 7 };
+  } } as unknown as TgApi;
+  const id = await sendFormatted(api, 1, "<b>Done</b> a &lt; b", undefined, true);
+  assert.equal(id, 7);
+  assert.equal(sent[1].text, "Done a < b");
+  assert.equal(sent[1].parse_mode, undefined);
 });
