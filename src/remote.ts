@@ -90,17 +90,30 @@ export async function waitForAnswer(db: DB, id: number, pollMs = 500): Promise<u
 export function isAway(db: DB): boolean { return kvGet(db, "away") === "1"; }
 export function setAway(db: DB, away: boolean) { kvSet(db, "away", away ? "1" : "0"); }
 
-/** One-line, human-readable description of a tool call for an approval message. */
+/** Human-readable description of a tool call for an approval message: intent first, then the details, then a risk hint. */
 export function describeToolCall(tool: string, input: Record<string, unknown>): string {
   const s = (v: unknown, n = 900) => String(v ?? "").slice(0, n);
   switch (tool) {
-    case "Bash": return `Run command:\n${s(input.command)}${input.description ? `\n(${s(input.description, 200)})` : ""}`;
-    case "Edit": case "MultiEdit": return `Edit file: ${s(input.file_path)}`;
-    case "Write": return `Write file: ${s(input.file_path)} (${String(input.content ?? "").length} chars)`;
-    case "NotebookEdit": return `Edit notebook: ${s(input.notebook_path)}`;
-    case "WebFetch": return `Fetch URL: ${s(input.url)}`;
-    case "WebSearch": return `Web search: ${s(input.query)}`;
-    case "Read": return `Read file: ${s(input.file_path)}`;
-    default: return `${tool}: ${s(JSON.stringify(input), 900)}`;
+    case "Bash": {
+      const cmd = s(input.command, 1200);
+      const why = input.description ? `Wants to: ${s(input.description, 200)}\n\n` : "";
+      return `${why}Command:\n${cmd}\n\n${bashRisk(cmd)}`;
+    }
+    case "Edit": case "MultiEdit": return `Wants to: edit a file\n${s(input.file_path)}`;
+    case "Write": return `Wants to: write a file (${String(input.content ?? "").length} characters)\n${s(input.file_path)}`;
+    case "NotebookEdit": return `Wants to: edit a notebook\n${s(input.notebook_path)}`;
+    case "WebFetch": return `Wants to: open a web page\n${s(input.url)}`;
+    case "WebSearch": return `Wants to: search the web for\n${s(input.query)}`;
+    case "Read": return `Wants to: read a file\n${s(input.file_path)}`;
+    default: return `Wants to use ${tool}:\n${s(JSON.stringify(input), 900)}`;
   }
+}
+
+/** Rough, conservative hint about what a shell command does. Never used to decide anything automatically. */
+export function bashRisk(cmd: string): string {
+  const c = cmd.toLowerCase();
+  if (/\brm\s|git\s+(push|reset|clean|checkout\s+--|branch\s+-d)|\bsudo\b|\bcurl\b.*\|\s*(sh|bash)|\bnpm\s+publish|\bdd\b|\bmkfs/.test(c)) return "⚠️ Can delete data or affect things outside this project — check carefully.";
+  if (/(^|[^>])>(?!&)|\bmv\s|\bcp\s|\btee\b|\bsed\s+-i|\b(npm|pnpm|yarn|pip3?|brew|gem|pod)\s+(install|add|i|update|upgrade)\b|\bxcodebuild\b|\bswift\s+build|\bgit\s+(add|commit|stash|merge|rebase)/.test(c)) return "✏️ May create or change files.";
+  if (/^[\s\S]*$/.test(c) && /\b(grep|rg|cat|head|tail|ls|find|sed\s+-n|wc|python3? -[ic]|git\s+(status|diff|log|show))\b/.test(c)) return "👀 Looks read-only (it reads and searches).";
+  return "ℹ️ Check what this does before allowing.";
 }

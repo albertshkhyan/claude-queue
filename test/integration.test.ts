@@ -128,3 +128,22 @@ test("dashboard: localhost-only host check, token auth, origin check, no CORS", 
     assert.equal((await fetch(`${base}/../package.json`)).status, 404);
   } finally { server.closeAllConnections(); server.close(); }
 });
+
+
+test("/queue with dropped files: paths become attachments; files without an instruction are refused", async () => {
+  const e = setup();
+  const p = e.project("app");
+  const dir = join(e.home, "Downloads", "refs");
+  mkdirSync(dir, { recursive: true });
+  const f1 = join(dir, "Quad’s Infinity Rise Keyframes.png");
+  const f2 = join(dir, "Rapid Rush stopwatch.png");
+  writeFileSync(f1, "a"); writeFileSync(f2, "b");
+  const none = JSON.parse(runHook({ hook_event_name: "UserPromptSubmit", session_id: "s", cwd: p, prompt: `/queue\n'${f1}'\n'${f2}'` }).out);
+  assert.match(none.reason, /no instruction/);
+  assert.equal(listTasks(e.db).length, 0);
+  const ok = JSON.parse(runHook({ hook_event_name: "UserPromptSubmit", session_id: "s", cwd: p, prompt: `/queue Implement these references\n'${f1}'\n'${f2}'` }).out);
+  assert.match(ok.reason, /Queued #1/);
+  assert.match(ok.reason, /2 attachment/);
+  const t = listTasks(e.db)[0];
+  assert.equal(t.prompt, "Implement these references");
+});

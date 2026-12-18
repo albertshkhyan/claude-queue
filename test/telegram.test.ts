@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
+import { writeFileSync } from "node:fs";
 import { setup, drain } from "./helpers.js";
 import { TelegramBridge, TgApi, saveTg, loadTg, waitForPairing, type TgConfig } from "../src/telegram.js";
 import { addTask, listTasks, mustGet, viewTask, isPaused } from "../src/store.js";
@@ -265,7 +266,7 @@ test("remote: a queue task's permission request is approved from Telegram (allow
   const { p, tg, cfg, b, waitFor } = await remoteSetup();
   try {
     const out = hookProc({ hook_event_name: "PermissionRequest", session_id: "q1", cwd: p, tool_name: "Bash", tool_input: { command: "npm test" } }, { CQ_TASK_ID: "1" });
-    const m = await waitFor(/🔐 Permission request — queue task #1/);
+    const m = await waitFor(/🔐 Claude asks for permission\napp · queue task #1/);
     assert.match(String(m.params.text), /npm test/);
     const allow = (m.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0][0].callback_data;
     tg.button(allow);
@@ -287,7 +288,7 @@ test("remote: interactive sessions are forwarded only in away mode; a text reply
     assert.ok(Date.now() - t0 < 5000);
     setAway(e.db, true);
     const out = hookProc({ hook_event_name: "PermissionRequest", session_id: "i1", cwd: p, tool_name: "Bash", tool_input: { command: "rm -rf build" } });
-    const m = await waitFor(/🔐 Permission request — your/);
+    const m = await waitFor(/🔐 Claude asks for permission\napp · your/);
     tg.msg("No, use npm run clean instead", { reply_to_message: { message_id: msgIdOf(m) } });
     await b.pollOnce(cfg);
     const res = JSON.parse(await out);
@@ -304,10 +305,20 @@ test("remote: AskUserQuestion is answered from Telegram (button + typed answer)"
       { question: "Which palette?", header: "Colors", options: [{ label: "Blue" }, { label: "Orange" }], multiSelect: false },
       { question: "Animation speed?", header: "Speed", options: [{ label: "Fast" }, { label: "Slow" }], multiSelect: false },
     ];
-    const out = hookProc({ hook_event_name: "PreToolUse", session_id: "i2", cwd: p, tool_name: "AskUserQuestion", tool_input: { questions } });
+    const transcript = pjoin(e.home, "transcript.jsonl");
+    writeFileSync(transcript, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "I rebuilt the keyboard animations; two choices are left before I polish them." }] } }) + "\n");
+    const out = hookProc({ hook_event_name: "PreToolUse", session_id: "i2", cwd: p, transcript_path: transcript, tool_name: "AskUserQuestion", tool_input: { questions } });
     const q1 = await waitFor(/Which palette\?/);
-    const q2 = await waitFor(/Animation speed\?/);
+    assert.match(String(q1.params.text), /question 1 of 2/);
+    assert.match(String(q1.params.text), /What Claude was doing:[\s\S]*rebuilt the keyboard animations/);
+    assert.match(String(q1.params.text), /2️⃣ Orange/);
+    await b.flushRequests(cfg);
+    assert.ok(!tg.sent.some((s) => /Animation speed\?/.test(String(s.params.text))), "question 2 waits until question 1 is answered");
     tg.button((q1.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[1][0].callback_data); // Orange
+    await b.pollOnce(cfg);
+    assert.match(tg.lastText(), /Question 1: Orange/);
+    const q2 = await waitFor(/Animation speed\?/);
+    assert.match(String(q2.params.text), /question 2 of 2/);
     tg.msg("Medium, about 250ms", { reply_to_message: { message_id: msgIdOf(q2) } });
     await b.pollOnce(cfg);
     const res = JSON.parse(await out);
@@ -322,7 +333,7 @@ test("remote: away mode forwards a finished turn; replying continues the session
   try {
     setAway(e.db, true);
     const out = hookProc({ hook_event_name: "Stop", session_id: "i3", cwd: p, stop_hook_active: false, background_tasks: [], last_assistant_message: "Should I also update the tests?" });
-    const m = await waitFor(/💬 Claude finished a turn/);
+    const m = await waitFor(/💬 Claude finished and is waiting/);
     assert.match(String(m.params.text), /update the tests\?/);
     tg.msg("Yes, update them", { reply_to_message: { message_id: msgIdOf(m) } });
     await b.pollOnce(cfg);
@@ -356,7 +367,7 @@ test("remote: approving on the Mac retracts the Telegram request; parallel calls
     await hookProc({ hook_event_name: "PostToolUse", session_id: "i5", cwd: p, tool_name: "Bash", tool_input: { command: "npm run build" }, tool_response: {} });
     assert.equal(await a, "", "the Mac decided; the hook leaves no decision");
     await b.flushRequests(cfg);
-    assert.ok(tg.sent.some((s) => /handled on the Mac/.test(String(s.params.text))));
+    assert.ok(tg.sent.some((s) => /answered on the Mac/.test(String(s.params.text))));
     const web = tg.sent.find((s) => /example\.com/.test(String(s.params.text)))!;
     tg.button((web.params.reply_markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0][0].callback_data);
     await b.pollOnce(cfg);
@@ -397,4 +408,28 @@ test("telegram: '/' menu lists commands + per-project shortcuts; shortcuts queue
     await b.pollOnce(loadTg()); // the real loop reloads the config before every poll
     assert.equal(mustGet(e.db, 4).project_path, mustGet(e.db, 1).project_path);
   } finally { tg.server.close(); }
+});
+
+
+test("remote: replying with a number picks that option", async () => {
+  const { e, p, tg, cfg, b, waitFor, msgIdOf } = await remoteSetup();
+  try {
+    setAway(e.db, true);
+    const questions = [{ question: "Listen how?", header: "Listen", options: [{ label: "Sound Board on iPhone (Recommended)" }, { label: "Listening page on Mac" }, { label: "Both" }], multiSelect: false }];
+    const out = hookProc({ hook_event_name: "PreToolUse", session_id: "i7", cwd: p, tool_name: "AskUserQuestion", tool_input: { questions } });
+    const m = await waitFor(/Listen how\?/);
+    tg.msg("3", { reply_to_message: { message_id: msgIdOf(m) } });
+    await b.pollOnce(cfg);
+    assert.deepEqual(JSON.parse(await out).hookSpecificOutput.updatedInput.answers, { "Listen how?": "Both" });
+  } finally { tg.server.close(); }
+});
+
+
+test("permission messages say what Claude wants and how risky it looks", async () => {
+  const { describeToolCall } = await import("../src/remote.js");
+  const ro = describeToolCall("Bash", { command: 'grep -rn "struct DayStamp" Packages | head -40', description: "Check PIL, typography API, DayStamp" });
+  assert.match(ro, /^Wants to: Check PIL, typography API, DayStamp/);
+  assert.match(ro, /read-only/);
+  assert.match(describeToolCall("Bash", { command: "rm -rf build" }), /delete/);
+  assert.match(describeToolCall("Bash", { command: "npm install lodash" }), /change files/);
 });

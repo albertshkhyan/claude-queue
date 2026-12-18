@@ -6,12 +6,12 @@
  *  3. Optional same-session mode: on Stop, hand the next queued task to the idle session.
  * It must never break Claude Code: every failure exits 0 with no output.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, openSync, fstatSync, readSync, closeSync, statSync } from "node:fs";
 import { openDb, tx, now, kvSet, type DB } from "./db.js";
 import { recordHookEvent, type SessionRow } from "./sessions.js";
 import { loadConfig, projectConfig } from "./config.js";
 import { lineReader } from "./args.js";
-import { execute } from "./commands.js";
+import { execute, COMMANDS } from "./commands.js";
 import { listTasks, transition, refreshDependencies, isPaused, viewTask, getDeps, getTask, mustGet, updateFields, type Task } from "./store.js";
 import { parseReport, buildPrompt, systemAppend } from "./report.js";
 import { gitSnapshot } from "./verify.js";
@@ -54,7 +54,23 @@ async function onPrompt(db: DB, input: Record<string, unknown>) {
   const m = QUEUE_RE.exec(prompt);
   if (!m) return;
   const cwd = typeof input.cwd === "string" ? input.cwd : process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
-  const rest = (m[1] ?? "").trim();
+  let rest = (m[1] ?? "").trim();
+  // Files dropped into the chat arrive as quoted absolute paths: turn them into real attachments.
+  const { files, text } = extractDroppedFiles(rest);
+  if (files.length) {
+    const first = text.split(/\s+/)[0]?.toLowerCase() ?? "";
+    if (first && COMMANDS.includes(first) && first !== "add") {
+      emit({ decision: "block", reason: `Files can only be attached when adding a task: /queue <instruction> + the files.`, hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } });
+      return;
+    }
+    const instruction = first === "add" ? text.slice(3).trim() : text;
+    if (!instruction) {
+      emit({ decision: "block", reason: `Not queued: ${files.length} file(s) but no instruction.\nWrite what to do with them, e.g.\n/queue Implement the screens shown in these references  <drop the files here>`, hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } });
+      return;
+    }
+    const q = (p: string) => (p.includes('"') ? `'${p}'` : `"${p}"`);
+    rest = `add ${files.map((f) => `--file ${q(f)}`).join(" ")} ${instruction.startsWith("-") && !instruction.startsWith("--") ? "-- " : ""}${instruction}`;
+  }
   let res = rest ? await execute(lineReader(rest), { db, cwd, source: "hook", env: process.env }) : await execute(lineReader("help"), { db, cwd, source: "hook", env: process.env });
   const atts = Array.isArray(input.attachments) ? input.attachments : [];
   if (atts.length && res.code === 0) {
@@ -65,6 +81,21 @@ async function onPrompt(db: DB, input: Record<string, unknown>) {
     reason: res.out,
     hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true },
   });
+}
+
+/**
+ * Pull out absolute paths of existing files that were dropped into the prompt ('…', "…" or bare /Users/… tokens).
+ * Everything else stays as the instruction text.
+ */
+export function extractDroppedFiles(input: string): { files: string[]; text: string } {
+  const files: string[] = [];
+  const re = /'(\/[^'\n]+)'|"(\/[^"\n]+)"|(?:^|\s)(\/(?:Users|Volumes|private|tmp)\/\S+)/g;
+  const text = input.replace(re, (whole, a: string | undefined, b: string | undefined, c: string | undefined) => {
+    const p = (a ?? b ?? c ?? "").replace(/\\ /g, " ");
+    try { if (p && statSync(p).isFile()) { files.push(p); return " "; } } catch { /* not a file */ }
+    return whole;
+  });
+  return { files: [...new Set(files)], text: text.replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").trim() };
 }
 
 /** Same-session mode: on Stop, record the finished handoff task and hand over the next one. */
@@ -129,6 +160,30 @@ function remoteEligible(db: DB): { ok: boolean; managed: boolean; ttlMs: number 
   return { ok: managed || isAway(db), managed, ttlMs };
 }
 
+/** Best effort: the last thing Claude said before asking, from the session transcript (JSONL). Never throws. */
+function lastAssistantText(input: Record<string, unknown>): string {
+  try {
+    const p = typeof input.transcript_path === "string" ? input.transcript_path : "";
+    if (!p) return "";
+    const fd = openSync(p, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const len = Math.min(size, 256 * 1024);
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, size - len);
+      const lines = buf.toString("utf8").split("\n").reverse();
+      for (const l of lines) {
+        let e: { type?: string; message?: { content?: unknown } };
+        try { e = JSON.parse(l); } catch { continue; }
+        if (e.type !== "assistant" || !Array.isArray(e.message?.content)) continue;
+        const text = (e.message!.content as { type?: string; text?: string }[]).filter((c) => c.type === "text" && c.text).map((c) => c.text).join("\n").trim();
+        if (text) return text.slice(-1200);
+      }
+    } finally { closeSync(fd); }
+  } catch { /* no context */ }
+  return "";
+}
+
 function origin(session: SessionRow | null) {
   return { projectPath: session?.project_path ?? null, taskId: process.env.CQ_TASK_ID ? Number(process.env.CQ_TASK_ID) : null, client: session?.client ?? null };
 }
@@ -138,7 +193,7 @@ async function onPermission(db: DB, input: Record<string, unknown>, session: Ses
   if (!el.ok) return; // no decision: normal dialog (interactive) / denied (headless)
   const o = origin(session);
   const id = createRequest(db, { kind: "permission", sessionId: String(input.session_id ?? ""), taskId: o.taskId, projectPath: o.projectPath, ttlMs: el.ttlMs,
-    payload: { tool_name: String(input.tool_name ?? "tool"), tool_input: (input.tool_input ?? {}) as Record<string, unknown>, client: o.client } });
+    payload: { tool_name: String(input.tool_name ?? "tool"), tool_input: (input.tool_input ?? {}) as Record<string, unknown>, client: o.client, context: lastAssistantText(input) } });
   const ans = (await waitForAnswer(db, id)) as { decision?: string; message?: string } | null;
   if (ans?.decision === "allow") {
     emit({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
@@ -157,7 +212,7 @@ async function onAskUser(db: DB, input: Record<string, unknown>, session: Sessio
   const questions = Array.isArray(toolInput.questions) ? toolInput.questions : [];
   if (!questions.length) return;
   const o = origin(session);
-  const id = createRequest(db, { kind: "question", sessionId: String(input.session_id ?? ""), taskId: o.taskId, projectPath: o.projectPath, ttlMs: el.ttlMs, payload: { questions, client: o.client } });
+  const id = createRequest(db, { kind: "question", sessionId: String(input.session_id ?? ""), taskId: o.taskId, projectPath: o.projectPath, ttlMs: el.ttlMs, payload: { questions, client: o.client, context: lastAssistantText(input) } });
   const ans = (await waitForAnswer(db, id)) as { answers?: Record<string, string> } | null;
   if (ans?.answers) {
     emit({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...toolInput, answers: ans.answers } } });

@@ -65,8 +65,8 @@ This uses Claude Code's official hooks. **PermissionRequest** lets a hook answer
 
 | Situation | What arrives in Telegram | What you do |
 |---|---|---|
-| A **queue task** needs a permission (always forwarded while the bot is on) | 🔐 Permission request, with the exact command, file or URL | **✅ Allow once** or **❌ Deny**, or reply with text to deny and tell Claude what to do instead |
-| A **queue task** or an **away-mode session** asks a multiple-choice question | ❓ with one button per option (one message per question) | Tap an option or reply with your own answer. The task continues when every question has an answer. |
+| A **queue task** needs a permission (always forwarded while the bot is on) | 🔐 What Claude **wants to do** in plain words, the exact command, file or URL, and a risk hint (👀 read-only / ✏️ changes files / ⚠️ can delete) | **✅ Allow once** or **❌ Deny**, or reply with text to deny and tell Claude what to do instead |
+| A **queue task** or an **away-mode session** asks a multiple-choice question | ❓ one question at a time, with what Claude was doing just before, numbered options with their descriptions, and one button per option | Tap an option, reply with its number (or several, like `1,3`), or reply with your own answer. The next question follows, and Claude continues once all are answered. |
 | **Away mode:** your own VS Code, Cursor or terminal session needs a permission | 🔐 as above | Same. On VS Code and Cursor, the dialog on the Mac stays open too, and whichever answers first wins. |
 | **Away mode:** your session finishes a turn, for example with a question in plain text | 💬 Claude's last message | Reply to continue the conversation in that same session, or tap **Done** |
 

@@ -170,6 +170,8 @@ export function projectSlug(name: string): string | null {
   return s;
 }
 
+const KIND_NAME: Record<string, string> = { permission: "Permission request", question: "Question", stop: "Conversation" };
+
 // ------------------------------------------------------------------ bridge
 
 export interface BridgeOpts { log?: (m: string) => void; api?: TgApi; pollTimeoutSec?: number }
@@ -523,42 +525,77 @@ export class TelegramBridge {
     for (const r of closedUnnoted(this.db)) {
       if (!r.tg_message_ids && r.status === "cancelled") continue; // never shown, nothing to retract
       await this.send(api, cfg.allowedUserId!, r.status === "cancelled"
-        ? `☑️ Request r${r.id} (${r.kind}) was handled on the Mac.`
-        : `⌛ Request r${r.id} (${r.kind}) expired without an answer${r.task_id ? ` — queue task #${r.task_id} treats it as denied` : " — the dialog is still open on the Mac"}.`);
+        ? `☑️ ${KIND_NAME[r.kind]} (${this.where(r)}) was answered on the Mac.`
+        : `⌛ ${KIND_NAME[r.kind]} (${this.where(r)}) expired without an answer — ${r.task_id ? `queue task #${r.task_id} stops and waits for you` : "it is still waiting on the Mac"}.`);
     }
     for (const r of pendingRequests(this.db)) {
-      if (r.tg_message_ids) continue;
-      const ids: Record<string, number> = {};
-      for (const m of this.renderRequest(r)) {
-        const res = await api.call<{ message_id: number }>("sendMessage", { chat_id: cfg.allowedUserId, text: clip(m.text), disable_web_page_preview: true, ...(m.buttons ? { reply_markup: { inline_keyboard: m.buttons } } : {}) });
-        ids[String(res.message_id)] = m.q ?? -1;
-        kvSet(this.db, `tgreq:${res.message_id}`, `${r.id}:${m.q ?? -1}`);
+      const ids = JSON.parse(r.tg_message_ids ?? "{}") as Record<string, number>;
+      let msg: { text: string; buttons?: Btn[][]; q?: number } | null = null;
+      if (r.kind === "question") {
+        // One question at a time: send the next unanswered one once the previous is answered.
+        const parts = JSON.parse(kvGet(this.db, `reqpart:${r.id}`) ?? "{}") as Record<string, string>;
+        const qs = (JSON.parse(r.payload).questions ?? []) as { question?: string }[];
+        const next = qs.findIndex((q, i) => parts[String(q.question ?? i)] === undefined);
+        if (next < 0 || Object.values(ids).includes(next)) continue;
+        msg = this.renderQuestion(r, next);
+      } else {
+        if (r.tg_message_ids) continue;
+        msg = this.renderRequest(r)[0];
       }
+      const res = await api.call<{ message_id: number }>("sendMessage", { chat_id: cfg.allowedUserId, text: clip(msg.text), disable_web_page_preview: true, ...(msg.buttons ? { reply_markup: { inline_keyboard: msg.buttons } } : {}) });
+      ids[String(res.message_id)] = msg.q ?? -1;
+      kvSet(this.db, `tgreq:${res.message_id}`, `${r.id}:${msg.q ?? -1}`);
       this.db.prepare("UPDATE remote_requests SET tg_message_ids=? WHERE id=?").run(JSON.stringify(ids), r.id);
     }
   }
 
   private where(r: RemoteRequest, client?: string | null): string {
     const proj = r.project_path ? basename(r.project_path) : "?";
-    return r.task_id ? `queue task #${r.task_id} · ${proj}` : `your ${client && /vscode/i.test(client) ? "VS Code/Cursor" : client ?? "Claude"} session · ${proj}`;
+    const c = client ?? (() => { try { return (JSON.parse(r.payload) as { client?: string }).client ?? null; } catch { return null; } })();
+    const app = !c ? "Claude Code" : /vscode/i.test(c) ? "VS Code/Cursor" : /desktop/i.test(c) ? "Claude desktop app" : /cli/i.test(c) ? "terminal" : "Claude Code";
+    return r.task_id ? `${proj} · queue task #${r.task_id}` : `${proj} · your ${app} session`;
+  }
+
+  private waitNote(r: RemoteRequest): string {
+    const mins = Math.max(1, Math.round((r.expires_at - Date.now()) / 60_000));
+    return r.task_id
+      ? `⏳ Claude waits up to ${mins} min. No answer → the task stops and waits for you.`
+      : `⏳ Claude waits up to ${mins} min. You can also answer on the Mac; whichever comes first wins.`;
+  }
+
+  private context(p: Record<string, unknown>): string {
+    const c = typeof p.context === "string" ? p.context.trim() : "";
+    return c ? `What Claude was doing:\n“${clip(c.replace(/\s+/g, " "), 450)}”\n\n` : "";
+  }
+
+  renderQuestion(r: RemoteRequest, qi: number): { text: string; buttons?: Btn[][]; q?: number } {
+    const p = JSON.parse(r.payload) as Record<string, unknown>;
+    const qs = (p.questions ?? []) as { question?: string; header?: string; multiSelect?: boolean; options?: { label?: string; description?: string }[] }[];
+    const q = qs[qi];
+    const nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"];
+    const opts = (q.options ?? []).map((o, oi) => `${nums[oi] ?? `${oi + 1}.`} ${o.label ?? ""}${o.description ? `\n      ${clip(o.description, 300)}` : ""}`).join("\n\n");
+    const head = `❓ Claude needs your decision\n${this.where(r)}${qs.length > 1 ? ` · question ${qi + 1} of ${qs.length}` : ""}`;
+    const how = q.multiSelect
+      ? "Tap one option, or reply with several numbers (e.g. 1,3) or your own answer."
+      : "Tap an option, or reply to this message with your own answer.";
+    return {
+      q: qi,
+      text: `${head}\n\n${qi === 0 ? this.context(p) : ""}${q.header ? `【${q.header}】 ` : ""}${q.question ?? ""}\n\n${opts}\n\n${how}\n${this.waitNote(r)}`,
+      buttons: (q.options ?? []).map((o, oi) => [{ text: clip(`${nums[oi] ?? oi + 1} ${o.label ?? `Option ${oi + 1}`}`, 40), callback_data: `ask:${r.id}:${qi}:${oi}` }]),
+    };
   }
 
   renderRequest(r: RemoteRequest): { text: string; buttons?: Btn[][]; q?: number }[] {
     const p = JSON.parse(r.payload) as Record<string, unknown>;
-    const mins = Math.max(1, Math.round((r.expires_at - Date.now()) / 60_000));
     if (r.kind === "permission") {
-      return [{ text: `🔐 Permission request — ${this.where(r, p.client as string)}\n\n${describeToolCall(String(p.tool_name), (p.tool_input ?? {}) as Record<string, unknown>)}\n\nAllow applies to this one call only. Reply with text to deny and tell Claude what to do instead. Expires in ${mins} min.`,
+      return [{ text: `🔐 Claude asks for permission\n${this.where(r)}\n\n${this.context(p)}${describeToolCall(String(p.tool_name), (p.tool_input ?? {}) as Record<string, unknown>)}\n\n✅ Allow once = only this call, nothing permanent.\n❌ Deny, or reply with text to deny and tell Claude what to do instead.\n${this.waitNote(r)}`,
         buttons: [[{ text: "✅ Allow once", callback_data: `perm:${r.id}:allow` }, { text: "❌ Deny", callback_data: `perm:${r.id}:deny` }]] }];
     }
     if (r.kind === "question") {
-      const qs = (p.questions ?? []) as { question?: string; header?: string; options?: { label?: string; description?: string }[] }[];
-      return qs.map((q, qi) => ({
-        q: qi,
-        text: `❓ Claude asks (${this.where(r, p.client as string)})${qs.length > 1 ? ` ${qi + 1}/${qs.length}` : ""}\n\n${q.header ? q.header + ": " : ""}${q.question ?? ""}\n${(q.options ?? []).map((o, oi) => `${oi + 1}. ${o.label ?? ""}${o.description ? ` — ${o.description}` : ""}`).join("\n")}\n\nTap an option or reply with your own answer. Expires in ${mins} min.`,
-        buttons: (q.options ?? []).map((o, oi) => [{ text: clip(String(o.label ?? `Option ${oi + 1}`), 60), callback_data: `ask:${r.id}:${qi}:${oi}` }]),
-      }));
+      const qs = (p.questions ?? []) as unknown[];
+      return qs.map((_, qi) => this.renderQuestion(r, qi));
     }
-    return [{ text: `💬 Claude finished a turn (${this.where(r, p.client as string)}):\n\n${clip(String(p.message ?? ""), 3000)}\n\nReply to this message to continue the conversation from here. Expires in ${mins} min.`,
+    return [{ text: `💬 Claude finished and is waiting\n${this.where(r)}\n\n${clip(String(p.message ?? ""), 3000)}\n\nReply to this message to continue the conversation, or tap Done.\n${this.waitNote(r)}`,
       buttons: [[{ text: "Done — let it stop", callback_data: `stopdone:${r.id}` }]] }];
   }
 
@@ -566,8 +603,14 @@ export class TelegramBridge {
     const [rid, qi] = ref.split(":").map(Number);
     const r = getRequest(this.db, rid);
     if (!r || r.status !== "pending") return "This request already expired or was answered.";
-    if (r.kind === "permission") return answerRequest(this.db, rid, { decision: "deny", message: text }) ? "❌ Denied; your message was passed to Claude." : "Already handled.";
+    if (r.kind === "permission") return answerRequest(this.db, rid, { decision: "deny", message: text }) ? "❌ Denied. Your message was passed to Claude." : "Already handled.";
     if (r.kind === "stop") return answerRequest(this.db, rid, { reply: text }) ? "➡️ Sent. Claude continues in your session on the Mac." : "Already handled.";
+    // "2" or "1,3" → those options; anything else is a free-text answer.
+    const q = ((JSON.parse(r.payload).questions ?? []) as { options?: { label?: string }[] }[])[qi];
+    const picks = /^\s*\d+(\s*[,\s]\s*\d+)*\s*$/.test(text) ? text.split(/[,\s]+/).filter(Boolean).map(Number) : [];
+    if (q && picks.length && picks.every((n) => n >= 1 && n <= (q.options?.length ?? 0))) {
+      return this.answerQuestion(rid, qi, { text: picks.map((n) => q.options![n - 1].label ?? String(n)).join(", ") });
+    }
     return this.answerQuestion(rid, qi, { text });
   }
 
@@ -582,10 +625,12 @@ export class TelegramBridge {
     if (!value) return "Unknown option";
     const key = `reqpart:${rid}`;
     const parts = JSON.parse(kvGet(this.db, key) ?? "{}") as Record<string, string>;
+    if (parts[String(q.question ?? qi)] !== undefined) return "You already answered this question.";
     parts[String(q.question ?? qi)] = value;
     kvSet(this.db, key, JSON.stringify(parts));
-    if (Object.keys(parts).length < qs.length) return `Noted "${value}". ${qs.length - Object.keys(parts).length} question(s) left.`;
-    return answerRequest(this.db, rid, { answers: parts }) ? `✅ Answered: ${Object.values(parts).join(" · ")}` : "Already handled.";
+    const left = qs.length - Object.keys(parts).length;
+    if (left > 0) return `✅ ${qs.length > 1 ? `Question ${qi + 1}: ` : ""}${value}\nNext question coming…`;
+    return answerRequest(this.db, rid, { answers: parts }) ? `✅ ${qs.length > 1 ? "All answered" : `Answered: ${value}`}. Claude continues.` : "Already handled.";
   }
 
   // ---------------------------------------------------------------- notifications
